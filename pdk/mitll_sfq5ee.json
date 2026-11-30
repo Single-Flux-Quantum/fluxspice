@@ -21,7 +21,7 @@
     },
     "JJ": {
       "number": 3,
-      "aliases": [15],
+      "aliases": [15, 54],
       "datatype": 0,
       "type": "barrier",
       "jc_ka_cm2": 10.0,
@@ -38,26 +38,72 @@
     "M3": {
       "number": 30,
       "datatype": 0,
-      "type": "ground_plane",
+      "type": "routing",
       "thickness_nm": 250,
       "lambda_nm": 85
     },
     "M4": {
       "number": 40,
       "datatype": 0,
-      "type": "routing",
+      "type": "ground_plane",
+      "thickness_nm": 200,
+      "lambda_nm": 85
+    },
+    "M5": {
+      "number": 50,
+      "datatype": 0,
+      "type": "base_electrode",
+      "thickness_nm": 200,
+      "lambda_nm": 85
+    },
+    "R5": {
+      "number": 52,
+      "datatype": 0,
+      "type": "resistor",
+      "sheet_rho_ohm_sq": 2.0
+    },
+    "J5": {
+      "number": 54,
+      "datatype": 0,
+      "type": "barrier",
+      "jc_ka_cm2": 10.0,
+      "cs_ff_um2": 50.0,
+      "v_gap_mv": 2.8
+    },
+    "C5J": {
+      "number": 55,
+      "datatype": 0,
+      "type": "via"
+    },
+    "C5R": {
+      "number": 56,
+      "datatype": 0,
+      "type": "via"
+    },
+    "M6": {
+      "number": 60,
+      "datatype": 0,
+      "type": "counter_electrode",
+      "thickness_nm": 300,
+      "lambda_nm": 85
+    },
+    "M7": {
+      "number": 70,
+      "datatype": 0,
+      "type": "ground_plane",
       "thickness_nm": 200,
       "lambda_nm": 85
     },
     "RES": {
       "number": 4,
-      "aliases": [50],
+      "aliases": [50, 52],
       "datatype": 0,
       "type": "resistor",
       "sheet_rho_ohm_sq": 2.0
     },
     "VIA": {
       "number": 5,
+      "aliases": [11, 21, 31, 41, 51, 55, 56, 61, 71],
       "datatype": 0,
       "type": "via"
     },
