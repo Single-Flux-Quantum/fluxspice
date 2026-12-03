@@ -259,9 +259,46 @@ bool test_c17_simulation() {
 }
 
 // -------------------------------------------------------------
-// Test 7: Worked 3-JJ SQUID with Mutual Coupling, I_dc & Trapped Flux
+// Test 7: Worked 2-JJ + L_T SQUID (Section II-C) & 3-JJ SQUID Check
 // -------------------------------------------------------------
 bool test_worked_squid_mutual_trapped_flux() {
+    // Part A: Exact Section II-C Worked Circuit (benchmarks/worked_squid_lt.cir)
+    std::string worked_path = find_file_path({
+        "benchmarks/worked_squid_lt.cir",
+        "../benchmarks/worked_squid_lt.cir",
+        "release/benchmarks/worked_squid_lt.cir",
+        "../release/benchmarks/worked_squid_lt.cir",
+        "d:/proj/designs/sfq-lab/wip/fluxspice/release/benchmarks/worked_squid_lt.cir"
+    });
+    TEST_ASSERT(!worked_path.empty(), "worked_squid_lt.cir must be found");
+
+    fluxspice::Simulator sim2;
+    TEST_ASSERT(sim2.load_netlist(worked_path), "worked_squid_lt.cir should load cleanly");
+    TEST_ASSERT(sim2.jj_table.count == 2, "Section II-C worked SQUID has N_J = 2");
+    TEST_ASSERT(sim2.loop_proj.num_tree_ind() == 1, "Section II-C worked SQUID promotes L3 into tree T");
+    TEST_ASSERT(sim2.loop_proj.num_ind_chords() == 2, "Section II-C worked SQUID has 2 chord inductors (L1, L2)");
+    TEST_ASSERT(sim2.loop_proj.coupled_dim() == 2, "Both L1 and L2 form the 2x2 coupled L_tilde block");
+    TEST_ASSERT(sim2.run_transient(), "worked_squid_lt.cir simulation should succeed");
+    TEST_ASSERT(sim2.results.state_dimension == 4, "State dimension stays strictly 2*N_J = 4 despite L3 in T");
+
+    // Verify exact analytical matrix inversion for L1=4p, L2=4p, L3=2p, M12=1.2p, det=22.56 (pH)^2:
+    // evaluate_injected_currents_full returns +W_JJ * Phi_J (subtracted in KCL, giving -W_JJ * Phi_J in Eq. 10).
+    // W_JJ = (1 / 22.56p) * [[+7.6, -2.8], [-2.8, +4.0]] -> dI_inj = [+7.6, -2.8] * Phi0 / 22.56p.
+    std::vector<double> zero_phi(2, 0.0), zero_ib(1, 0.0), i_trapped(2, 0.0);
+    std::vector<double> pulse_phi = {2.0 * fluxspice::constants::PI, 0.0}, i_total(2, 0.0);
+    sim2.loop_proj.evaluate_injected_currents_full(zero_phi.data(), nullptr, nullptr, nullptr, zero_ib.data(),
+                                                   i_trapped.data(), nullptr, nullptr);
+    sim2.loop_proj.evaluate_injected_currents_full(pulse_phi.data(), nullptr, nullptr, nullptr, zero_ib.data(),
+                                                   i_total.data(), nullptr, nullptr);
+    const double det_p = 22.56e-12;
+    const double exp_dI0 = +7.6 * fluxspice::constants::PHI_0 / det_p;
+    const double exp_dI1 = -2.8 * fluxspice::constants::PHI_0 / det_p;
+    TEST_ASSERT(std::abs((i_total[0] - i_trapped[0]) - exp_dI0) < 1e-11,
+                "Analytical W_JJ entry (0,0) with tree inductor L3=2p & M12=1.2p must match");
+    TEST_ASSERT(std::abs((i_total[1] - i_trapped[1]) - exp_dI1) < 1e-11,
+                "Analytical W_JJ entry (1,0) with tree inductor L3=2p & M12=1.2p must match");
+
+    // Part B: 3-JJ SQUID with multi-K coupling, I_dc, and trapped flux
     std::string netlist =
         "* Worked 3-JJ SQUID with mutual coupling K, tree inductor bridge, I_dc, and trapped flux\n"
         ".model jjmit jj(rtype=1, vg=2.8mV, cap=0.07pF, r0=160, rn=16, icrit=0.1mA)\n"

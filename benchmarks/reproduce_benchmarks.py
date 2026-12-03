@@ -102,7 +102,7 @@ def run_fluxspice(cli_bin, cir_path, threads, csv_out):
     return info
 
 
-def run_josim(josim_bin, cir_path, csv_out, timeout_s=180.0):
+def run_josim(josim_bin, cir_path, csv_out, timeout_s=240.0):
     cwd = os.path.dirname(cir_path)
     fname = os.path.basename(cir_path)
     t0 = time.perf_counter()
@@ -126,7 +126,7 @@ def main():
     parser.add_argument("--cli", default=None, help="Path to fluxspice-cli binary")
     parser.add_argument("--josim", default=None, help="Optional path to Release josim-cli binary")
     parser.add_argument("--threads", nargs="+", type=int, default=[1, 4], help="Thread counts (default: 1 4)")
-    parser.add_argument("--timeout", type=float, default=180.0, help="JoSIM timeout seconds (default: 180)")
+    parser.add_argument("--timeout", type=float, default=240.0, help="JoSIM timeout seconds (default: 240)")
     parser.add_argument("--out", default=os.path.join(BENCH_DIR, "repro_results"), help="Output directory")
     args = parser.parse_args()
 
