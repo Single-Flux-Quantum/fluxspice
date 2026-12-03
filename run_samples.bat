@@ -34,7 +34,7 @@ if %errorlevel% neq 0 (
 echo [+] Sample 1 PASSED.
 echo.
 
-echo [SAMPLE 2] Simulating SFQ ALU Core (102 JJs) [Threads=1]...
+echo [SAMPLE 2] Simulating SFQ ALU Core (101 JJs) [Threads=1]...
 %CLI_BIN% -v -t 1 -o sample_waveforms\alu_waveforms.csv circuits\alu.cir
 if %errorlevel% neq 0 (
     echo [FAILED] Sample 2 alu simulation failed!
@@ -43,7 +43,7 @@ if %errorlevel% neq 0 (
 echo [+] Sample 2 PASSED.
 echo.
 
-echo [SAMPLE 3] Simulating Brent-Kung 4-bit Parallel Prefix Adder (198 JJs) [Threads=4]...
+echo [SAMPLE 3] Simulating Brent-Kung 4-bit Parallel Prefix Adder (201 JJs) [Threads=4]...
 %CLI_BIN% -v -t 4 -o sample_waveforms\brent_kung_waveforms.csv circuits\brent_kung_4b.cir
 if %errorlevel% neq 0 (
     echo [FAILED] Sample 3 brent_kung_4b simulation failed!
@@ -52,7 +52,7 @@ if %errorlevel% neq 0 (
 echo [+] Sample 3 PASSED.
 echo.
 
-echo [SAMPLE 4] Simulating Synchronous Shift Register (110 JJs) [Threads=2]...
+echo [SAMPLE 4] Simulating Synchronous Shift Register (12 JJs) [Threads=2]...
 %CLI_BIN% -v -t 2 -o sample_waveforms\shift_reg_waveforms.csv circuits\shift_register_left.cir
 if %errorlevel% neq 0 (
     echo [FAILED] Sample 4 shift_register_left simulation failed!

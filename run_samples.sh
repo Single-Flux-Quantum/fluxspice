@@ -29,17 +29,17 @@ $CLI_BIN -v -t 1 -o sample_waveforms/c17_waveforms.csv circuits/c17.cir
 echo "[+] Sample 1 PASSED."
 echo ""
 
-echo "[SAMPLE 2] Simulating SFQ ALU Core (102 JJs) [Threads=1]..."
+echo "[SAMPLE 2] Simulating SFQ ALU Core (101 JJs) [Threads=1]..."
 $CLI_BIN -v -t 1 -o sample_waveforms/alu_waveforms.csv circuits/alu.cir
 echo "[+] Sample 2 PASSED."
 echo ""
 
-echo "[SAMPLE 3] Simulating Brent-Kung 4-bit Parallel Prefix Adder (198 JJs) [Threads=4]..."
+echo "[SAMPLE 3] Simulating Brent-Kung 4-bit Parallel Prefix Adder (201 JJs) [Threads=4]..."
 $CLI_BIN -v -t 4 -o sample_waveforms/brent_kung_waveforms.csv circuits/brent_kung_4b.cir
 echo "[+] Sample 3 PASSED."
 echo ""
 
-echo "[SAMPLE 4] Simulating Synchronous Shift Register (110 JJs) [Threads=2]..."
+echo "[SAMPLE 4] Simulating Synchronous Shift Register (12 JJs) [Threads=2]..."
 $CLI_BIN -v -t 2 -o sample_waveforms/shift_reg_waveforms.csv circuits/shift_register_left.cir
 echo "[+] Sample 4 PASSED."
 echo ""

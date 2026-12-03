@@ -1,0 +1,18 @@
+* Worked 2-JJ DC SQUID with Tree Inductor L3, Mutual Coupling, and Trapped Flux
+* Matches Section II-C worked example in IEEE TAS manuscript:
+*   B1: 1 -> 0, B2: 2 -> 0  (selected in Pass 1 tree T)
+*   L3: 3 -> 2              (promoted in Pass 2 tree T to span node 3)
+*   L1: 1 -> 0, L2: 1 -> 3  (cotree chords L)
+*   K12 L1 L2 0.3           (M_12 = k * sqrt(L1 * L2))
+*   phi0 = 0.5*Phi0 trapped on L2; L_eff,22 = L2 + L3, dim(y) = 2*N_J = 4.
+.model jjmit jj(rtype=1, vg=2.8mV, cap=0.07pF, r0=160, rn=16, icrit=0.1mA)
+B1 1 0 jjmit area=1.0
+B2 2 0 jjmit area=1.0
+L3 3 2 2p
+L1 1 0 4p
+L2 1 3 4p phi0=1.0339166e-15
+K12 L1 L2 0.3
+Ib1 0 1 70u
+.plot v(B1) v(B2) i(L1) i(L2)
+.tran 0.25p 50p 0 0.25p
+.end
