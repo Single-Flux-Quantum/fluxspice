@@ -53,8 +53,15 @@ struct SubcircuitDef {
 
 class SpiceParser {
 public:
+    using ParamMap = ExpressionParser::ParamMap;
+    struct ExpandedLine {
+        std::string text;
+        int32_t env_id = 0;
+    };
+
     std::unordered_map<std::string, JJModelDef> models;
     std::unordered_map<std::string, SubcircuitDef> subcircuits;
+    std::vector<ParamMap> param_envs;
     TransientConfig tran;
     std::vector<std::string> print_variables;
 
@@ -190,7 +197,9 @@ public:
         SourceTable<double>& src_table) 
     {
 
-        // 2. First Pass: Collect models and subcircuit definitions
+        // 2. First Pass: Collect models, global .param, and subcircuit definitions
+        param_envs.clear();
+        param_envs.emplace_back(); // env_id = 0 is global scope
         std::vector<std::string> flat_lines;
         for (size_t i = 0; i < lines.size(); ++i) {
             auto tokens = tokenize(lines[i]);
@@ -198,13 +207,15 @@ public:
 
             std::string upper_cmd = to_upper(tokens[0]);
             if (upper_cmd == ".MODEL") {
-                parse_model_card(tokens);
+                parse_model_card(tokens, &param_envs[0]);
+            } else if (upper_cmd == ".PARAM") {
+                parse_param_line(lines[i], param_envs[0]);
             } else if (upper_cmd == ".SUBCKT") {
                 if (tokens.size() >= 2) {
                     SubcircuitDef subckt;
-                    subckt.name = tokens[1];
+                    subckt.name = to_upper(tokens[1]);
                     for (size_t p = 2; p < tokens.size(); ++p) {
-                        subckt.ports.push_back(tokens[p]);
+                        subckt.ports.push_back(to_upper(tokens[p]));
                     }
                     ++i;
                     while (i < lines.size()) {
@@ -212,48 +223,53 @@ public:
                         if (!sub_tokens.empty() && to_upper(sub_tokens[0]) == ".ENDS") {
                             break;
                         }
-                        subckt.lines.push_back(lines[i]);
+                        if (!sub_tokens.empty() && to_upper(sub_tokens[0]) == ".MODEL") {
+                            parse_model_card(sub_tokens, &param_envs[0]);
+                        } else {
+                            subckt.lines.push_back(lines[i]);
+                        }
                         ++i;
                     }
-                    subcircuits[subckt.name] = subckt;
+                    subcircuits[subckt.name] = std::move(subckt);
                 }
             } else {
                 flat_lines.push_back(lines[i]);
             }
         }
 
-        // 3. Second Pass: Hierarchical Subcircuit Expansion
-        std::vector<std::string> expanded_lines;
+        // 3. Second Pass: Hierarchical Subcircuit Expansion (with scoped .param)
+        std::vector<ExpandedLine> expanded_lines;
         for (const auto& line : flat_lines) {
             auto tokens = tokenize(line);
             if (tokens.empty()) continue;
 
             if (tokens[0][0] == 'X' || tokens[0][0] == 'x') {
-                expand_subcircuit_instance(tokens, "", expanded_lines);
+                expand_subcircuit_instance(tokens, "", 0, expanded_lines);
             } else {
-                expanded_lines.push_back(line);
+                expanded_lines.push_back({line, 0});
             }
         }
 
         // 4. Third Pass: Instantiate components into DOD tables
-        for (const auto& line : expanded_lines) {
-            auto tokens = tokenize(line);
+        for (const auto& eline : expanded_lines) {
+            auto tokens = tokenize(eline.text);
             if (tokens.empty()) continue;
+            const ParamMap* env = &param_envs[eline.env_id];
 
             char first_char = std::toupper(tokens[0][0]);
             if (tokens[0][0] == '.') {
-                parse_control_card(tokens);
+                parse_control_card(tokens, env);
             } else {
                 switch (first_char) {
-                    case 'B': parse_jj(tokens, graph, jj_table); break;
-                    case 'L': parse_inductor(tokens, graph, ind_table); break;
-                    case 'K': parse_mutual(tokens, ind_table); break;
-                    case 'R': parse_resistor(tokens, graph, res_table); break;
-                    case 'C': parse_capacitor(tokens, graph, cap_table); break;
-                    case 'T': parse_tx(tokens, graph, tx_table, res_table); break;
-                    case 'I': 
-                    case 'V': 
-                    case 'P': parse_source(tokens, graph, src_table); break;
+                    case 'B': parse_jj(tokens, graph, jj_table, env); break;
+                    case 'L': parse_inductor(tokens, graph, ind_table, env); break;
+                    case 'K': parse_mutual(tokens, ind_table, env); break;
+                    case 'R': parse_resistor(tokens, graph, res_table, env); break;
+                    case 'C': parse_capacitor(tokens, graph, cap_table, env); break;
+                    case 'T': parse_tx(tokens, graph, tx_table, res_table, env); break;
+                    case 'I':
+                    case 'V':
+                    case 'P': parse_source(tokens, graph, src_table, env); break;
                     default: break;
                 }
             }
@@ -266,13 +282,13 @@ private:
     static std::vector<std::string> tokenize(const std::string& line) {
         std::vector<std::string> tokens;
         std::string current;
-        bool in_parentheses = false;
+        int paren_depth = 0;
 
         for (char c : line) {
-            if (c == '(') in_parentheses = true;
-            if (c == ')') in_parentheses = false;
+            if (c == '(' || c == '{') ++paren_depth;
+            else if ((c == ')' || c == '}') && paren_depth > 0) --paren_depth;
 
-            if ((c == ' ' || c == '\t' || c == ',') && !in_parentheses) {
+            if ((c == ' ' || c == '\t' || c == ',') && paren_depth == 0) {
                 if (!current.empty()) {
                     tokens.push_back(current);
                     current.clear();
@@ -286,14 +302,44 @@ private:
     }
 
     static std::string to_upper(std::string s) {
-        for (char& c : s) c = std::toupper(c);
+        for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         return s;
     }
 
-    void parse_model_card(const std::vector<std::string>& tokens) {
+    static void parse_param_line(const std::string& line, ParamMap& env) {
+        size_t pos = line.find_first_not_of(" \t");
+        if (pos == std::string::npos) return;
+        while (pos < line.size() && !std::isspace(static_cast<unsigned char>(line[pos]))) ++pos; // skip .param
+        std::string rest = line.substr(pos);
+
+        // Extract top-level key=expr pairs (ignoring '=' inside parentheses/braces)
+        std::vector<std::string> stmts;
+        std::string cur;
+        int depth = 0;
+        for (char c : rest) {
+            if (c == '(' || c == '{') ++depth;
+            else if ((c == ')' || c == '}') && depth > 0) --depth;
+            if ((c == ' ' || c == '\t' || c == ',') && depth == 0) {
+                if (!cur.empty()) { stmts.push_back(cur); cur.clear(); }
+            } else {
+                cur += c;
+            }
+        }
+        if (!cur.empty()) stmts.push_back(cur);
+
+        for (const auto& st : stmts) {
+            size_t eq = st.find('=');
+            if (eq == std::string::npos || eq == 0) continue;
+            std::string key = to_upper(st.substr(0, eq));
+            std::string val_expr = st.substr(eq + 1);
+            env[key] = ExpressionParser::parse_value_with_units(val_expr, &env);
+        }
+    }
+
+    void parse_model_card(const std::vector<std::string>& tokens, const ParamMap* env) {
         if (tokens.size() < 3) return;
         JJModelDef model;
-        model.name = tokens[1];
+        model.name = to_upper(tokens[1]);
 
         // Format: .model <name> jj(rtype=1, vg=2.8mV, ...)
         std::string params_str;
@@ -318,13 +364,13 @@ private:
                 std::string v = kv.substr(eq_pos + 1);
 
                 if (k == "RTYPE") model.rtype = std::stoi(v);
-                else if (k == "VG") model.vg = ExpressionParser::parse_value_with_units(v);
-                else if (k == "CAP") model.cap = ExpressionParser::parse_value_with_units(v);
-                else if (k == "R0") model.r0 = ExpressionParser::parse_value_with_units(v);
-                else if (k == "RN") model.rn = ExpressionParser::parse_value_with_units(v);
-                else if (k == "ICRIT" || k == "IC") model.icrit = ExpressionParser::parse_value_with_units(v);
-                else if (k == "DELV") model.delv = ExpressionParser::parse_value_with_units(v);
-                else if (k == "PHI_OFF") model.phi_off = ExpressionParser::parse_value_with_units(v);
+                else if (k == "VG") model.vg = ExpressionParser::parse_value_with_units(v, env);
+                else if (k == "CAP") model.cap = ExpressionParser::parse_value_with_units(v, env);
+                else if (k == "R0") model.r0 = ExpressionParser::parse_value_with_units(v, env);
+                else if (k == "RN") model.rn = ExpressionParser::parse_value_with_units(v, env);
+                else if (k == "ICRIT" || k == "IC") model.icrit = ExpressionParser::parse_value_with_units(v, env);
+                else if (k == "DELV") model.delv = ExpressionParser::parse_value_with_units(v, env);
+                else if (k == "PHI_OFF") model.phi_off = ExpressionParser::parse_value_with_units(v, env);
             }
         }
         models[model.name] = model;
@@ -333,15 +379,16 @@ private:
     void expand_subcircuit_instance(
         const std::vector<std::string>& tokens,
         const std::string& prefix,
-        std::vector<std::string>& out_lines) 
+        int32_t parent_env_id,
+        std::vector<ExpandedLine>& out_lines)
     {
         if (tokens.size() < 3) return;
         std::string inst_name = prefix.empty() ? tokens[0] : prefix + "_" + tokens[0];
-        std::string subckt_name = tokens.back();
+        std::string subckt_name = to_upper(tokens.back());
 
         auto it = subcircuits.find(subckt_name);
         if (it == subcircuits.end()) {
-            std::cerr << "[FluxSPICE Warning] Subcircuit not found: " << subckt_name << "\n";
+            std::cerr << "[FluxSPICE Warning] Subcircuit not found: " << tokens.back() << "\n";
             return;
         }
 
@@ -349,56 +396,66 @@ private:
         size_t num_ports = subckt.ports.size();
         if (tokens.size() - 2 < num_ports) return;
 
+        // Allocate scoped parameter environment inheriting from parent scope
+        ParamMap local_params = param_envs[parent_env_id];
+        int32_t local_env_id = static_cast<int32_t>(param_envs.size());
+        for (const auto& line : subckt.lines) {
+            auto st = tokenize(line);
+            if (!st.empty() && to_upper(st[0]) == ".PARAM") {
+                parse_param_line(line, local_params);
+            }
+        }
+        param_envs.push_back(std::move(local_params));
+
         std::unordered_map<std::string, std::string> node_map;
         for (size_t p = 0; p < num_ports; ++p) {
             node_map[subckt.ports[p]] = tokens[1 + p];
         }
 
+        auto map_node = [&](const std::string& raw) -> std::string {
+            std::string up = to_upper(raw);
+            auto mit = node_map.find(up);
+            if (mit != node_map.end()) return mit->second;
+            if (up == "0" || up == "GND") return "0";
+            return up + "_" + inst_name;
+        };
+
         for (const auto& line : subckt.lines) {
             auto sub_tokens = tokenize(line);
             if (sub_tokens.empty()) continue;
+            std::string cmd = to_upper(sub_tokens[0]);
+            if (cmd == ".PARAM" || cmd == ".MODEL") continue;
 
             if (sub_tokens[0][0] == 'X' || sub_tokens[0][0] == 'x') {
                 std::vector<std::string> remapped_sub = sub_tokens;
                 if (remapped_sub.size() >= 3) {
                     for (size_t i = 1; i + 1 < remapped_sub.size(); ++i) {
-                        auto map_it = node_map.find(remapped_sub[i]);
-                        if (map_it != node_map.end()) {
-                            remapped_sub[i] = map_it->second;
-                        } else if (remapped_sub[i] == "0" || remapped_sub[i] == "GND" || remapped_sub[i] == "gnd") {
-                            remapped_sub[i] = "0";
-                        } else {
-                            remapped_sub[i] = remapped_sub[i] + "_" + inst_name;
-                        }
+                        remapped_sub[i] = map_node(remapped_sub[i]);
                     }
                 }
-                expand_subcircuit_instance(remapped_sub, inst_name, out_lines);
+                expand_subcircuit_instance(remapped_sub, inst_name, local_env_id, out_lines);
             } else {
                 std::string new_line = sub_tokens[0] + "_" + inst_name;
+                char kind = std::toupper(static_cast<unsigned char>(sub_tokens[0][0]));
                 for (size_t i = 1; i < sub_tokens.size(); ++i) {
-                    auto map_it = node_map.find(sub_tokens[i]);
-                    if (map_it != node_map.end()) {
-                        new_line += " " + map_it->second;
-                    } else if (sub_tokens[i] == "0" || sub_tokens[i] == "GND") {
-                        new_line += " 0";
-                    } else if (i == 1 || i == 2 || (i == 3 && (sub_tokens[0][0] == 'T' || sub_tokens[0][0] == 't')) || (i == 4 && (sub_tokens[0][0] == 'T' || sub_tokens[0][0] == 't'))) {
-                        new_line += " " + sub_tokens[i] + "_" + inst_name;
+                    if (i == 1 || i == 2 || ((kind == 'T') && (i == 3 || i == 4))) {
+                        new_line += " " + map_node(sub_tokens[i]);
                     } else {
                         new_line += " " + sub_tokens[i];
                     }
                 }
-                out_lines.push_back(new_line);
+                out_lines.push_back({std::move(new_line), local_env_id});
             }
         }
     }
 
-    void parse_control_card(const std::vector<std::string>& tokens) {
+    void parse_control_card(const std::vector<std::string>& tokens, const ParamMap* env) {
         std::string cmd = to_upper(tokens[0]);
         if (cmd == ".TRAN") {
-            if (tokens.size() >= 2) tran.tstep = ExpressionParser::parse_value_with_units(tokens[1]);
-            if (tokens.size() >= 3) tran.tstop = ExpressionParser::parse_value_with_units(tokens[2]);
-            if (tokens.size() >= 4) tran.tstart = ExpressionParser::parse_value_with_units(tokens[3]);
-            if (tokens.size() >= 5) tran.tmax = ExpressionParser::parse_value_with_units(tokens[4]);
+            if (tokens.size() >= 2) tran.tstep = ExpressionParser::parse_value_with_units(tokens[1], env);
+            if (tokens.size() >= 3) tran.tstop = ExpressionParser::parse_value_with_units(tokens[2], env);
+            if (tokens.size() >= 4) tran.tstart = ExpressionParser::parse_value_with_units(tokens[3], env);
+            if (tokens.size() >= 5) tran.tmax = ExpressionParser::parse_value_with_units(tokens[4], env);
             else tran.tmax = tran.tstep * 2.0;
         } else if (cmd == ".PRINT" || cmd == ".PLOT") {
             for (size_t i = 1; i < tokens.size(); ++i) {
@@ -418,7 +475,7 @@ private:
                 std::string k = tok.substr(0, eq_pos);
                 std::string v = tok.substr(eq_pos + 1);
                 if (k == "TEMP" || k == "TNOM") {
-                    tran.temp_kelvin = ExpressionParser::parse_value_with_units(v);
+                    tran.temp_kelvin = ExpressionParser::parse_value_with_units(v, env);
                     if (tran.temp_kelvin <= 0.0) tran.enable_noise = false;
                 } else if (k == "NOISE") {
                     tran.enable_noise = (std::stod(v) != 0.0);
@@ -429,20 +486,20 @@ private:
         }
     }
 
-    void parse_jj(const std::vector<std::string>& tokens, CircuitMultigraph& graph, JJTable<double>& jj_table) {
+    void parse_jj(const std::vector<std::string>& tokens, CircuitMultigraph& graph, JJTable<double>& jj_table, const ParamMap* env) {
         if (tokens.size() < 4) return;
         std::string label = tokens[0];
         NodeId pos = graph.get_or_create_node(tokens[1]);
         NodeId neg = graph.get_or_create_node(tokens[2]);
-        std::string model_name = tokens[3];
+        std::string model_name = to_upper(tokens[3]);
 
         double area = 1.0;
         double ic_override = -1.0;
 
         for (size_t i = 4; i < tokens.size(); ++i) {
             std::string t = to_upper(tokens[i]);
-            if (t.starts_with("AREA=")) area = ExpressionParser::parse_value_with_units(t.substr(5));
-            else if (t.starts_with("IC=")) ic_override = ExpressionParser::parse_value_with_units(t.substr(3));
+            if (t.starts_with("AREA=")) area = ExpressionParser::parse_value_with_units(t.substr(5), env);
+            else if (t.starts_with("IC=")) ic_override = ExpressionParser::parse_value_with_units(t.substr(3), env);
         }
 
         JJModelDef m;
@@ -458,19 +515,20 @@ private:
         graph.add_edge(label, BranchType::Junction, pos, neg, static_cast<int32_t>(jj_table.count - 1));
     }
 
-    void parse_inductor(const std::vector<std::string>& tokens, CircuitMultigraph& graph, InductorTable<double>& ind_table) {
+    void parse_inductor(const std::vector<std::string>& tokens, CircuitMultigraph& graph, InductorTable<double>& ind_table, const ParamMap* env) {
         if (tokens.size() < 4) return;
         std::string label = tokens[0];
         NodeId pos = graph.get_or_create_node(tokens[1]);
         NodeId neg = graph.get_or_create_node(tokens[2]);
-        double val = ExpressionParser::parse_value_with_units(tokens[3]);
+        double val = ExpressionParser::parse_value_with_units(tokens[3], env);
         double init_flux = 0.0;
         for (size_t i = 4; i < tokens.size(); ++i) {
             std::string t = to_upper(tokens[i]);
             if (t.starts_with("IC=")) {
-                init_flux = val * ExpressionParser::parse_value_with_units(t.substr(3));
-            } else if (t.starts_with("PHI=")) {
-                init_flux = ExpressionParser::parse_value_with_units(t.substr(4));
+                init_flux = val * ExpressionParser::parse_value_with_units(t.substr(3), env);
+            } else if (t.starts_with("PHI=") || t.starts_with("PHI0=")) {
+                size_t eq = t.find('=');
+                init_flux = ExpressionParser::parse_value_with_units(t.substr(eq + 1), env);
             }
         }
 
@@ -478,37 +536,37 @@ private:
         graph.add_edge(label, BranchType::Inductor, pos, neg, static_cast<int32_t>(ind_table.count - 1));
     }
 
-    void parse_mutual(const std::vector<std::string>& tokens, InductorTable<double>& ind_table) {
+    void parse_mutual(const std::vector<std::string>& tokens, InductorTable<double>& ind_table, const ParamMap* env) {
         if (tokens.size() < 4) return;
         std::string label = tokens[0];
         std::string l1 = tokens[1];
         std::string l2 = tokens[2];
-        double k_val = ExpressionParser::parse_value_with_units(tokens[3]);
+        double k_val = ExpressionParser::parse_value_with_units(tokens[3], env);
         ind_table.add_mutual_coupling(label, l1, l2, k_val);
     }
 
-    void parse_resistor(const std::vector<std::string>& tokens, CircuitMultigraph& graph, ResistorTable<double>& res_table) {
+    void parse_resistor(const std::vector<std::string>& tokens, CircuitMultigraph& graph, ResistorTable<double>& res_table, const ParamMap* env) {
         if (tokens.size() < 4) return;
         std::string label = tokens[0];
         NodeId pos = graph.get_or_create_node(tokens[1]);
         NodeId neg = graph.get_or_create_node(tokens[2]);
-        double val = ExpressionParser::parse_value_with_units(tokens[3]);
+        double val = ExpressionParser::parse_value_with_units(tokens[3], env);
 
         res_table.add_resistor(label, pos, neg, val);
         graph.add_edge(label, BranchType::Resistor, pos, neg, static_cast<int32_t>(res_table.count - 1));
     }
 
-    void parse_capacitor(const std::vector<std::string>& tokens, CircuitMultigraph& graph, CapacitorTable<double>& cap_table) {
+    void parse_capacitor(const std::vector<std::string>& tokens, CircuitMultigraph& graph, CapacitorTable<double>& cap_table, const ParamMap* env) {
         if (tokens.size() < 4) return;
         std::string label = tokens[0];
         NodeId pos = graph.get_or_create_node(tokens[1]);
         NodeId neg = graph.get_or_create_node(tokens[2]);
-        double val = ExpressionParser::parse_value_with_units(tokens[3]);
+        double val = ExpressionParser::parse_value_with_units(tokens[3], env);
         double init_v = 0.0;
         for (size_t i = 4; i < tokens.size(); ++i) {
             std::string t = to_upper(tokens[i]);
             if (t.starts_with("IC=")) {
-                init_v = ExpressionParser::parse_value_with_units(t.substr(3));
+                init_v = ExpressionParser::parse_value_with_units(t.substr(3), env);
             }
         }
 
@@ -516,7 +574,7 @@ private:
         graph.add_edge(label, BranchType::Capacitor, pos, neg, static_cast<int32_t>(cap_table.count - 1));
     }
 
-    void parse_tx(const std::vector<std::string>& tokens, CircuitMultigraph& graph, TransmissionLineTable<double>& tx_table, ResistorTable<double>& res_table) {
+    void parse_tx(const std::vector<std::string>& tokens, CircuitMultigraph& graph, TransmissionLineTable<double>& tx_table, ResistorTable<double>& res_table, const ParamMap* env) {
         if (tokens.size() < 7) return;
         std::string label = tokens[0];
         NodeId p1 = graph.get_or_create_node(tokens[1]);
@@ -529,8 +587,8 @@ private:
 
         for (size_t i = 5; i < tokens.size(); ++i) {
             std::string t = to_upper(tokens[i]);
-            if (t.starts_with("Z0=")) z0 = ExpressionParser::parse_value_with_units(t.substr(3));
-            else if (t.starts_with("TD=")) td = ExpressionParser::parse_value_with_units(t.substr(3));
+            if (t.starts_with("Z0=")) z0 = ExpressionParser::parse_value_with_units(t.substr(3), env);
+            else if (t.starts_with("TD=")) td = ExpressionParser::parse_value_with_units(t.substr(3), env);
         }
 
         // Register Norton port conductances (1/Z0, noiseless) so TL ports integrate into tree/cutsets cleanly
@@ -545,7 +603,7 @@ private:
         tx_table.add_transmission_line(label, p1, n1, p2, n2, z0, td, tran.tstep, r1_idx, r2_idx);
     }
 
-    void parse_source(const std::vector<std::string>& tokens, CircuitMultigraph& graph, SourceTable<double>& src_table) {
+    void parse_source(const std::vector<std::string>& tokens, CircuitMultigraph& graph, SourceTable<double>& src_table, const ParamMap* env) {
         if (tokens.size() < 4) return;
         std::string label = tokens[0];
         char kind = std::toupper(label[0]);
@@ -557,7 +615,7 @@ private:
 
         if (func_str == "DC" && tokens.size() >= 5) {
             wf.type = WaveformType::DC;
-            wf.dc_value = ExpressionParser::parse_value_with_units(tokens[4]);
+            wf.dc_value = ExpressionParser::parse_value_with_units(tokens[4], env);
         } else if (func_str.starts_with("PWL(") || func_str == "PWL") {
             wf.type = WaveformType::PWL;
             std::string full_pwl;
@@ -570,8 +628,8 @@ private:
             std::string dummy, t_str, v_str;
             ss >> dummy; // "PWL"
             while (ss >> t_str >> v_str) {
-                wf.pwl_time.push_back(ExpressionParser::parse_value_with_units(t_str));
-                wf.pwl_val.push_back(ExpressionParser::parse_value_with_units(v_str));
+                wf.pwl_time.push_back(ExpressionParser::parse_value_with_units(t_str, env));
+                wf.pwl_val.push_back(ExpressionParser::parse_value_with_units(v_str, env));
             }
         } else if (func_str.starts_with("PULSE(") || func_str == "PULSE") {
             wf.type = WaveformType::PULSE;
@@ -584,13 +642,13 @@ private:
             std::istringstream ss(full_pulse);
             std::string dummy, s_v1, s_v2, s_td, s_tr, s_tf, s_pw, s_per;
             ss >> dummy >> s_v1 >> s_v2 >> s_td >> s_tr >> s_tf >> s_pw >> s_per;
-            if (!s_v1.empty()) wf.v1 = ExpressionParser::parse_value_with_units(s_v1);
-            if (!s_v2.empty()) wf.v2 = ExpressionParser::parse_value_with_units(s_v2);
-            if (!s_td.empty()) wf.td = ExpressionParser::parse_value_with_units(s_td);
-            if (!s_tr.empty()) wf.tr = ExpressionParser::parse_value_with_units(s_tr);
-            if (!s_tf.empty()) wf.tf = ExpressionParser::parse_value_with_units(s_tf);
-            if (!s_pw.empty()) wf.pw = ExpressionParser::parse_value_with_units(s_pw);
-            if (!s_per.empty()) wf.per = ExpressionParser::parse_value_with_units(s_per);
+            if (!s_v1.empty()) wf.v1 = ExpressionParser::parse_value_with_units(s_v1, env);
+            if (!s_v2.empty()) wf.v2 = ExpressionParser::parse_value_with_units(s_v2, env);
+            if (!s_td.empty()) wf.td = ExpressionParser::parse_value_with_units(s_td, env);
+            if (!s_tr.empty()) wf.tr = ExpressionParser::parse_value_with_units(s_tr, env);
+            if (!s_tf.empty()) wf.tf = ExpressionParser::parse_value_with_units(s_tf, env);
+            if (!s_pw.empty()) wf.pw = ExpressionParser::parse_value_with_units(s_pw, env);
+            if (!s_per.empty()) wf.per = ExpressionParser::parse_value_with_units(s_per, env);
         } else if (func_str.starts_with("SIN(") || func_str == "SIN") {
             wf.type = WaveformType::SINUSOID;
             std::string full_sin;
@@ -602,16 +660,16 @@ private:
             std::istringstream ss(full_sin);
             std::string dummy, s_vo, s_va, s_freq, s_td, s_theta, s_phase;
             ss >> dummy >> s_vo >> s_va >> s_freq >> s_td >> s_theta >> s_phase;
-            if (!s_vo.empty()) wf.vo = ExpressionParser::parse_value_with_units(s_vo);
-            if (!s_va.empty()) wf.va = ExpressionParser::parse_value_with_units(s_va);
-            if (!s_freq.empty()) wf.freq = ExpressionParser::parse_value_with_units(s_freq);
-            if (!s_td.empty()) wf.td = ExpressionParser::parse_value_with_units(s_td);
-            if (!s_theta.empty()) wf.theta = ExpressionParser::parse_value_with_units(s_theta);
-            if (!s_phase.empty()) wf.phase_rad = ExpressionParser::parse_value_with_units(s_phase) * (constants::PI / 180.0);
+            if (!s_vo.empty()) wf.vo = ExpressionParser::parse_value_with_units(s_vo, env);
+            if (!s_va.empty()) wf.va = ExpressionParser::parse_value_with_units(s_va, env);
+            if (!s_freq.empty()) wf.freq = ExpressionParser::parse_value_with_units(s_freq, env);
+            if (!s_td.empty()) wf.td = ExpressionParser::parse_value_with_units(s_td, env);
+            if (!s_theta.empty()) wf.theta = ExpressionParser::parse_value_with_units(s_theta, env);
+            if (!s_phase.empty()) wf.phase_rad = ExpressionParser::parse_value_with_units(s_phase, env) * (constants::PI / 180.0);
         } else {
             // Default DC numeric
             wf.type = WaveformType::DC;
-            wf.dc_value = ExpressionParser::parse_value_with_units(tokens[3]);
+            wf.dc_value = ExpressionParser::parse_value_with_units(tokens[3], env);
         }
 
         src_table.add_source(label, kind, pos, neg, wf);

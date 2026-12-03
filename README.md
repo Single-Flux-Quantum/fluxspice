@@ -18,21 +18,23 @@ release/
 ├── bin/
 │   ├── fluxspice-cli.exe           # Pre-built Windows simulation binary (Eigen::SimplicialLLT + OpenMP)
 │   ├── test_fluxspice.exe          # Pre-built Windows 16-test regression binary
+│   ├── fluxspice-cli               # Pre-built Linux x86_64 simulation binary (g++ OpenMP)
+│   ├── test_fluxspice              # Pre-built Linux x86_64 16-test regression binary
 │   └── libomp.dll                  # OpenMP multi-threading runtime (Windows)
-├── circuits/                       # Exact 12 MIT-LL SFQ5ee benchmark decks + PDK cell library
-│   ├── shift_register_left.cir     # 35 nodes, 12 JJs, 24 L
-│   ├── gray_counter.cir            # 82 nodes, 35 JJs, 75 L
-│   ├── c17.cir                     # 169 nodes, 81 JJs, 177 L
-│   ├── carry_lookahead_4b.cir      # 199 nodes, 81 JJs, 200 L
-│   ├── alu.cir                     # 231 nodes, 101 JJs, 208 L
-│   ├── kogge_stone_4b.cir          # 407 nodes, 186 JJs, 426 L
-│   ├── brent_kung_4b.cir           # 427 nodes, 201 JJs, 461 L
-│   ├── kogge_stone_8b.cir          # 1,015 nodes, 478 JJs, 1,054 L
-│   ├── brent_kung_8b.cir           # 1,051 nodes, 505 JJs, 1,117 L
-│   ├── c432.cir                    # 15,586 nodes, 7,774 JJs, 16,047 L
-│   ├── c880.cir                    # 16,114 nodes, 8,013 JJs, 17,030 L
-│   ├── c6288.cir                   # 245,754 nodes, 122,860 JJs, 252,872 L
-│   └── mitll_sfq5ee_cells.inc      # MIT-LL SFQ5ee subcircuit cell definitions
+├── circuits/                       # Exact 12 MIT-LL SFQ5ee benchmark decks + ColdFlux RSFQlib v2.1 PTL library
+│   ├── shift_register_left.cir     # 68 nodes, 30 JJs, 51 L
+│   ├── gray_counter.cir            # 199 nodes, 100 JJs, 168 L
+│   ├── c17.cir                     # 520 nodes, 240 JJs, 474 L
+│   ├── carry_lookahead_4b.cir      # 633 nodes, 316 JJs, 544 L
+│   ├── alu.cir                     # 540 nodes, 268 JJs, 459 L
+│   ├── kogge_stone_4b.cir          # 1,160 nodes, 586 JJs, 1,024 L
+│   ├── brent_kung_4b.cir           # 1,195 nodes, 606 JJs, 1,064 L
+│   ├── kogge_stone_8b.cir          # 2,760 nodes, 1,410 JJs, 2,448 L
+│   ├── brent_kung_8b.cir           # 2,823 nodes, 1,446 JJs, 2,520 L
+│   ├── c432.cir                    # 39,956 nodes, 20,258 JJs, 36,066 L
+│   ├── c880.cir                    # 44,120 nodes, 21,816 JJs, 39,980 L
+│   ├── c6288.cir                   # 628,515 nodes, 317,934 JJs, 565,163 L
+│   └── mitll_sfq5ee_cells.inc      # ColdFlux RSFQlib v2.1 PTL subcircuit cell definitions
 ├── benchmarks/                     # Versioned paper reproducibility package (IEEE TAS)
 │   ├── reproduce_benchmarks.py     # Automated runner across all 12 decks + validation cases
 │   ├── paper_metrics_final.json    # Raw 1T/2T/4T/8T core & wall telemetry for Tables I–IV

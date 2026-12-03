@@ -238,8 +238,8 @@ bool test_c17_simulation() {
     fluxspice::Simulator sim;
     bool ok = sim.load_netlist(c17_path);
     TEST_ASSERT(ok, "c17.cir should parse cleanly");
-    TEST_ASSERT(sim.jj_table.count == 81, "c17 should contain 81 Josephson Junctions");
-    TEST_ASSERT(sim.ind_table.count == 177, "c17 should contain 177 Inductors");
+    TEST_ASSERT(sim.jj_table.count == 240, "c17 should contain 240 Josephson Junctions");
+    TEST_ASSERT(sim.ind_table.count == 474, "c17 should contain 474 Inductors");
 
     bool sim_ok = sim.run_transient();
     TEST_ASSERT(sim_ok, "c17 transient simulation should succeed");

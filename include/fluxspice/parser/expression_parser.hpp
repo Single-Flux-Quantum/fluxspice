@@ -7,77 +7,169 @@
 #include <unordered_map>
 #include <cctype>
 #include <cmath>
-#include <sstream>
+#include <cstdlib>
 
 namespace fluxspice {
 
 class ExpressionParser {
 public:
-    // Parses standard SPICE engineering suffix notation
-    // 10p -> 10e-12, 5n -> 5e-9, 2u -> 2e-6, 1m -> 1e-3, 10k -> 10e3, 5meg -> 5e6, 100f -> 100e-15
-    static double parse_value_with_units(std::string_view str) {
+    using ParamMap = std::unordered_map<std::string, double>;
+
+    static std::string to_upper(std::string_view sv) {
+        std::string out(sv);
+        for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return out;
+    }
+
+    // Parses SPICE numeric literal with engineering suffixes or mathematical expressions with .param variables.
+    static double parse_value_with_units(std::string_view str, const ParamMap* params = nullptr) {
+        if (str.empty()) return 0.0;
+        // Strip surrounding whitespace and optional SPICE expression braces {...}
+        while (!str.empty() && std::isspace(static_cast<unsigned char>(str.front()))) str.remove_prefix(1);
+        while (!str.empty() && std::isspace(static_cast<unsigned char>(str.back()))) str.remove_suffix(1);
+        if (str.size() >= 2 && str.front() == '{' && str.back() == '}') {
+            str.remove_prefix(1);
+            str.remove_suffix(1);
+        }
         if (str.empty()) return 0.0;
 
-        // Skip leading whitespace
-        size_t start = 0;
-        while (start < str.size() && std::isspace(str[start])) ++start;
-        if (start >= str.size()) return 0.0;
+        ExprEval eval{str, 0, params};
+        double val = eval.parse_expr();
+        return std::isfinite(val) ? val : 0.0;
+    }
 
-        // Extract numeric part
-        size_t end = start;
-        if (str[end] == '+' || str[end] == '-') ++end;
-        bool has_dot = false;
-        bool has_e = false;
+private:
+    struct ExprEval {
+        std::string_view s;
+        size_t pos = 0;
+        const ParamMap* params = nullptr;
 
-        while (end < str.size()) {
-            char c = str[end];
-            if (std::isdigit(c)) {
-                ++end;
-            } else if (c == '.' && !has_dot && !has_e) {
-                has_dot = true;
-                ++end;
-            } else if ((c == 'e' || c == 'E') && !has_e) {
-                has_e = true;
-                ++end;
-                if (end < str.size() && (str[end] == '+' || str[end] == '-')) ++end;
-            } else {
-                break;
-            }
+        void skip_ws() {
+            while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
         }
 
-        std::string num_str(str.substr(start, end - start));
-        double val = 0.0;
-        try {
-            val = std::stod(num_str);
-        } catch (...) {
+        double parse_expr() {
+            double v = parse_term();
+            while (true) {
+                skip_ws();
+                if (pos >= s.size()) break;
+                char op = s[pos];
+                if (op == '+' || op == '-') {
+                    ++pos;
+                    double r = parse_term();
+                    v = (op == '+') ? (v + r) : (v - r);
+                } else {
+                    break;
+                }
+            }
+            return v;
+        }
+
+        double parse_term() {
+            double v = parse_factor();
+            while (true) {
+                skip_ws();
+                if (pos >= s.size()) break;
+                char op = s[pos];
+                if (op == '*' || op == '/') {
+                    ++pos;
+                    double r = parse_factor();
+                    if (op == '*') v *= r;
+                    else v = (r != 0.0) ? (v / r) : 0.0;
+                } else {
+                    break;
+                }
+            }
+            return v;
+        }
+
+        double parse_factor() {
+            skip_ws();
+            if (pos >= s.size()) return 0.0;
+            char c = s[pos];
+            if (c == '+') {
+                ++pos;
+                return parse_factor();
+            }
+            if (c == '-') {
+                ++pos;
+                return -parse_factor();
+            }
+            if (c == '(') {
+                ++pos;
+                double v = parse_expr();
+                skip_ws();
+                if (pos < s.size() && s[pos] == ')') ++pos;
+                return v;
+            }
+            if (std::isdigit(static_cast<unsigned char>(c)) || c == '.') {
+                return parse_number_with_units();
+            }
+            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+                size_t start = pos;
+                while (pos < s.size() && (std::isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '_')) {
+                    ++pos;
+                }
+                std::string ident = to_upper(s.substr(start, pos - start));
+                if (ident == "PI") return 3.14159265358979323846;
+                if (params) {
+                    auto it = params->find(ident);
+                    if (it != params->end()) return it->second;
+                }
+                return 0.0;
+            }
             return 0.0;
         }
 
-        // Check suffix
-        std::string suffix;
-        for (size_t i = end; i < str.size(); ++i) {
-            char c = std::tolower(str[i]);
-            if (std::isalpha(c)) suffix += c;
+        double parse_number_with_units() {
+            size_t start = pos;
+            bool has_dot = false;
+            bool has_e = false;
+            while (pos < s.size()) {
+                char ch = s[pos];
+                if (std::isdigit(static_cast<unsigned char>(ch))) {
+                    ++pos;
+                } else if (ch == '.' && !has_dot && !has_e) {
+                    has_dot = true;
+                    ++pos;
+                } else if ((ch == 'e' || ch == 'E') && !has_e) {
+                    has_e = true;
+                    ++pos;
+                    if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
+                } else {
+                    break;
+                }
+            }
+            double val = 0.0;
+            try {
+                val = std::stod(std::string(s.substr(start, pos - start)));
+            } catch (...) {
+                return 0.0;
+            }
+
+            size_t suf_start = pos;
+            while (pos < s.size() && std::isalpha(static_cast<unsigned char>(s[pos]))) ++pos;
+            if (pos == suf_start) return val;
+
+            std::string suffix;
+            for (size_t i = suf_start; i < pos; ++i) {
+                suffix += static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+            }
+            if (suffix.starts_with("meg")) return val * 1e6;
+            if (suffix.starts_with("mil")) return val * 25.4e-6;
+            switch (suffix[0]) {
+                case 'f': return val * 1e-15;
+                case 'p': return val * 1e-12;
+                case 'n': return val * 1e-9;
+                case 'u': return val * 1e-6;
+                case 'm': return val * 1e-3;
+                case 'k': return val * 1e3;
+                case 'g': return val * 1e9;
+                case 't': return val * 1e12;
+                default:  return val;
+            }
         }
-
-        if (suffix.empty()) return val;
-
-        if (suffix.starts_with("meg")) return val * 1e6;
-        if (suffix.starts_with("mil")) return val * 25.4e-6;
-
-        char s0 = suffix[0];
-        switch (s0) {
-            case 'f': return val * 1e-15; // femto
-            case 'p': return val * 1e-12; // pico
-            case 'n': return val * 1e-9;  // nano
-            case 'u': return val * 1e-6;  // micro
-            case 'm': return val * 1e-3;  // milli
-            case 'k': return val * 1e3;   // kilo
-            case 'g': return val * 1e9;   // giga
-            case 't': return val * 1e12;  // tera
-            default:  return val;
-        }
-    }
+    };
 };
 
 } // namespace fluxspice
