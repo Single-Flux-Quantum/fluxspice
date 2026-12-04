@@ -1,5 +1,5 @@
 * Worked 2-JJ DC SQUID with Tree Inductor L3, Mutual Coupling, and Trapped Flux
-* Matches Section II-C worked example in IEEE TAS manuscript:
+* Matches Section III-D worked example in IEEE TAS manuscript:
 *   B1: 1 -> 0, B2: 2 -> 0  (selected in Pass 1 tree T)
 *   L3: 3 -> 2              (promoted in Pass 2 tree T to span node 3)
 *   L1: 1 -> 0, L2: 1 -> 3  (cotree chords L)

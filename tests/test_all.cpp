@@ -259,10 +259,10 @@ bool test_c17_simulation() {
 }
 
 // -------------------------------------------------------------
-// Test 7: Worked 2-JJ + L_T SQUID (Section II-C) & 3-JJ SQUID Check
+// Test 7: Worked 2-JJ + L_T SQUID (Section III-D) & 3-JJ SQUID Check
 // -------------------------------------------------------------
 bool test_worked_squid_mutual_trapped_flux() {
-    // Part A: Exact Section II-C Worked Circuit (benchmarks/worked_squid_lt.cir)
+    // Part A: Exact Section III-D Worked Circuit (benchmarks/worked_squid_lt.cir)
     std::string worked_path = find_file_path({
         "benchmarks/worked_squid_lt.cir",
         "../benchmarks/worked_squid_lt.cir",
@@ -274,9 +274,9 @@ bool test_worked_squid_mutual_trapped_flux() {
 
     fluxspice::Simulator sim2;
     TEST_ASSERT(sim2.load_netlist(worked_path), "worked_squid_lt.cir should load cleanly");
-    TEST_ASSERT(sim2.jj_table.count == 2, "Section II-C worked SQUID has N_J = 2");
-    TEST_ASSERT(sim2.loop_proj.num_tree_ind() == 1, "Section II-C worked SQUID promotes L3 into tree T");
-    TEST_ASSERT(sim2.loop_proj.num_ind_chords() == 2, "Section II-C worked SQUID has 2 chord inductors (L1, L2)");
+    TEST_ASSERT(sim2.jj_table.count == 2, "Section III-D worked SQUID has N_J = 2");
+    TEST_ASSERT(sim2.loop_proj.num_tree_ind() == 1, "Section III-D worked SQUID promotes L3 into tree T");
+    TEST_ASSERT(sim2.loop_proj.num_ind_chords() == 2, "Section III-D worked SQUID has 2 chord inductors (L1, L2)");
     TEST_ASSERT(sim2.loop_proj.coupled_dim() == 2, "Both L1 and L2 form the 2x2 coupled L_tilde block");
     TEST_ASSERT(sim2.run_transient(), "worked_squid_lt.cir simulation should succeed");
     TEST_ASSERT(sim2.results.state_dimension == 4, "State dimension stays strictly 2*N_J = 4 despite L3 in T");
