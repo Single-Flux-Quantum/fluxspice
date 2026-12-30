@@ -84,13 +84,13 @@ public:
         out_clamped_at_dt_min = false;
         if (dim_ == 0) return true;
 
-        if (noise_temp_k > T(0) && noise_rng != nullptr) {
-            eval.sample_step_noise(noise_temp_k, dt, *noise_rng);
-            has_fsal_ = false;
-        }
-
         const T* y0 = ring.current_state();
         T* y_next = ring.candidate_state();
+
+        if (noise_temp_k > T(0) && noise_rng != nullptr) {
+            eval.sample_step_noise(noise_temp_k, dt, *noise_rng, y0);
+            has_fsal_ = false;
+        }
 
         // Stage 1: k1 = f(t, y0) (reuses k7 from previous accepted step when FSAL is valid)
         if (!use_fsal || !has_fsal_) {
@@ -161,19 +161,42 @@ public:
 
             // 4th Order Embedded Error: err = dt * sum(e_i * k_i)
             T max_err_ratio = 0.0;
+            bool has_nonfinite = false;
 #if defined(_OPENMP)
-            #pragma omp parallel for reduction(max:max_err_ratio) if(dim_ >= 1024) schedule(static)
+            #pragma omp parallel for reduction(max:max_err_ratio) reduction(||:has_nonfinite) if(dim_ >= 1024) schedule(static)
 #endif
             for (size_t i = 0; i < dim_; ++i) {
                 T diff = dt * ((71.0 / 57600.0) * k1_[i] - (71.0 / 16695.0) * k3_[i] 
                              + (71.0 / 1920.0) * k4_[i] - (17253.0 / 339200.0) * k5_[i] 
                              + (22.0 / 525.0) * k6_[i] - (1.0 / 40.0) * k7_[i]);
-                
+                if (!std::isfinite(y_next[i]) || !std::isfinite(diff) || !std::isfinite(k7_[i])) {
+                    has_nonfinite = true;
+                    continue;
+                }
                 T tol = atol_ + rtol_ * std::max(std::abs(y0[i]), std::abs(y_next[i]));
                 T ratio = std::abs(diff) / std::max<T>(tol, 1e-15);
-                if (ratio > max_err_ratio) {
+                if (!std::isfinite(ratio)) {
+                    has_nonfinite = true;
+                } else if (ratio > max_err_ratio) {
                     max_err_ratio = ratio;
                 }
+            }
+
+            if (has_nonfinite) {
+                ++out_rejections;
+                ring.rollback_step();
+                has_fsal_ = false;
+                if (dt <= dt_min) {
+                    // Never commit a NaN/Inf state: fail cleanly
+                    return false;
+                }
+                T dt_new = std::max(dt * T(0.25), dt_min);
+                if (noise_temp_k > T(0) && dt_new < dt) {
+                    eval.rescale_step_noise(dt, dt_new);
+                    eval.evaluate_rhs(t, y0, k1_.data());
+                }
+                dt = dt_new;
+                continue;
             }
 
             // Adaptive step size adjustment
@@ -200,7 +223,7 @@ public:
                 ++out_rejections;
                 ring.rollback_step();
                 if (dt <= dt_min) {
-                    // Already at minimum step floor: advance with warning to prevent hang
+                    // Already at minimum step floor (finite state): advance with warning to prevent hang
                     out_clamped_at_dt_min = true;
                     ring.commit_step(t + dt);
                     t += dt;

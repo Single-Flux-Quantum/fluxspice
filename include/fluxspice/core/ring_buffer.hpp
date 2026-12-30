@@ -158,8 +158,10 @@ public:
 
 /**
  * @brief Adaptive-Timestep Circular Delay Buffer for Lossless Transmission Lines.
- * Stores (time, value) pairs in a fixed-capacity ring buffer and evaluates
- * value(t_query) using binary search + cubic Hermite spline interpolation.
+ * Stores (time, value) pairs in a ring buffer sized to the delay window Td
+ * (dynamically growing only if adaptive sub-steps exceed initial capacity while
+ * remaining within retention_window_), and evaluates value(t_query) using
+ * binary search + cubic Hermite spline interpolation.
  */
 template <typename T = double>
 class TimeSeriesDelayBuffer {
@@ -167,30 +169,49 @@ private:
     std::vector<T> times_;
     std::vector<T> values_;
     size_t capacity_ = 0;
+    size_t max_capacity_ = (1u << 20);
     size_t head_ = 0;   // Next write index
     size_t count_ = 0;  // Number of valid samples stored
+    T retention_window_ = T(0);
 
     [[nodiscard]] size_t logical_to_physical(size_t logical_idx) const noexcept {
         size_t start = (count_ == capacity_) ? head_ : 0;
         return (start + logical_idx) % capacity_;
     }
 
+    void grow() {
+        size_t new_cap = std::min(capacity_ * 2, max_capacity_);
+        if (new_cap <= capacity_) return;
+        std::vector<T> new_times(new_cap, T(0));
+        std::vector<T> new_vals(new_cap, T(0));
+        for (size_t i = 0; i < count_; ++i) {
+            size_t phys = logical_to_physical(i);
+            new_times[i] = times_[phys];
+            new_vals[i] = values_[phys];
+        }
+        times_.swap(new_times);
+        values_.swap(new_vals);
+        capacity_ = new_cap;
+        head_ = count_ % capacity_;
+    }
+
 public:
     TimeSeriesDelayBuffer() = default;
 
-    explicit TimeSeriesDelayBuffer(size_t capacity, T initial_val = 0.0) {
-        resize(capacity, initial_val);
+    explicit TimeSeriesDelayBuffer(size_t capacity, T initial_val = 0.0, T retention_window = T(0)) {
+        resize(capacity, initial_val, retention_window);
     }
 
-    void resize(size_t capacity, T /*initial_val*/ = 0.0) {
+    void resize(size_t capacity, T /*initial_val*/ = 0.0, T retention_window = T(0)) {
         capacity_ = std::max<size_t>(capacity, 16);
         times_.assign(capacity_, 0.0);
         values_.assign(capacity_, 0.0);
         head_ = 0;
         count_ = 0;
+        retention_window_ = retention_window;
     }
 
-    void push(T t, T val) noexcept {
+    void push(T t, T val) {
         if (capacity_ == 0) resize(64);
         // Avoid duplicate timestamp entries if step dt was tiny
         if (count_ > 0) {
@@ -200,6 +221,13 @@ public:
                 return;
             }
         }
+        // If full and oldest sample is still inside the required delay window, grow capacity
+        if (count_ == capacity_ && retention_window_ > T(0) && capacity_ < max_capacity_) {
+            T oldest_t = times_[logical_to_physical(0)];
+            if ((t - oldest_t) <= retention_window_) {
+                grow();
+            }
+        }
         times_[head_] = t;
         values_[head_] = val;
         head_ = (head_ + 1) % capacity_;
@@ -207,8 +235,12 @@ public:
     }
 
     [[nodiscard]] T sample_at(T t_query) const noexcept {
-        if (count_ == 0 || t_query <= times_[logical_to_physical(0)]) {
-            return 0.0;
+        if (count_ == 0) {
+            return T(0);
+        }
+        size_t first_phys = logical_to_physical(0);
+        if (t_query <= times_[first_phys]) {
+            return (times_[first_phys] <= T(0)) ? T(0) : values_[first_phys];
         }
         size_t last_phys = logical_to_physical(count_ - 1);
         if (t_query >= times_[last_phys]) {

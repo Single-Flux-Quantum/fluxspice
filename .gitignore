@@ -1,3 +1,7 @@
+build/
+sample_waveforms/
+benchmarks/repro_results/
+output.csv
 *.tmp
 *.log
 __pycache__/

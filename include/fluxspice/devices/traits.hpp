@@ -16,10 +16,8 @@ concept DeviceModel = requires(M model, const typename M::Params& p,
 
 // Model type enum for Josephson Junctions
 enum class JJModelType : uint8_t {
-    RCSJ_Piecewise, // Standard piecewise-linear quasiparticle branch (Rtype=1)
-    RCSJ_Smooth,    // Continuous hyperbolic tangent smoothing (avoids discontinuity)
-    Werthamer_MTJ,  // Microscopic Tunnel Junction (Riedel peak singularity)
-    GateTunable_GTJJ// 3-terminal Gate-Tunable JJ (voltage-dependent Ic)
+    RCSJ_NoQP,      // Ideal tunnel junction without quasiparticle conductance (rtype=0)
+    RCSJ_Smooth     // Continuous hyperbolic tangent quasiparticle smoothing (rtype>=1)
 };
 
 } // namespace fluxspice

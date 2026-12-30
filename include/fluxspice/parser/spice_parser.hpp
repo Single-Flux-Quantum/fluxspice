@@ -73,10 +73,7 @@ public:
             std::filesystem::path("pdk") / filename,
             std::filesystem::path("../pdk") / filename,
             std::filesystem::path("release/pdk") / filename,
-            std::filesystem::path("../release/pdk") / filename,
-            std::filesystem::path("d:/proj/designs/sfq-lab/wip/fluxspice/release/pdk") / filename,
-            std::filesystem::path("d:/proj/designs/sfq-lab/wip/fluxsv/release/pdk") / filename,
-            std::filesystem::path("d:/proj/designs/sfq-lab/wip/fluxosc/pdk") / filename
+            std::filesystem::path("../release/pdk") / filename
         };
 
         for (const auto& p : search_paths) {
@@ -251,19 +248,21 @@ public:
         }
 
         // 4. Third Pass: Instantiate components into DOD tables
+        // Defer mutual inductance (K) cards until all inductors (L) exist regardless of netlist order.
+        std::vector<ExpandedLine> deferred_mutual_lines;
         for (const auto& eline : expanded_lines) {
             auto tokens = tokenize(eline.text);
             if (tokens.empty()) continue;
             const ParamMap* env = &param_envs[eline.env_id];
 
-            char first_char = std::toupper(tokens[0][0]);
+            char first_char = static_cast<char>(std::toupper(static_cast<unsigned char>(tokens[0][0])));
             if (tokens[0][0] == '.') {
                 parse_control_card(tokens, env);
             } else {
                 switch (first_char) {
                     case 'B': parse_jj(tokens, graph, jj_table, env); break;
                     case 'L': parse_inductor(tokens, graph, ind_table, env); break;
-                    case 'K': parse_mutual(tokens, ind_table, env); break;
+                    case 'K': deferred_mutual_lines.push_back(eline); break;
                     case 'R': parse_resistor(tokens, graph, res_table, env); break;
                     case 'C': parse_capacitor(tokens, graph, cap_table, env); break;
                     case 'T': parse_tx(tokens, graph, tx_table, res_table, env); break;
@@ -272,6 +271,16 @@ public:
                     case 'P': parse_source(tokens, graph, src_table, env); break;
                     default: break;
                 }
+            }
+        }
+
+        // 5. Fourth Pass: Bind mutual inductances after all inductors are registered
+        for (const auto& kline : deferred_mutual_lines) {
+            auto tokens = tokenize(kline.text);
+            if (tokens.empty()) continue;
+            const ParamMap* env = &param_envs[kline.env_id];
+            if (!parse_mutual(tokens, ind_table, env)) {
+                return false;
             }
         }
 
@@ -436,9 +445,12 @@ private:
                 expand_subcircuit_instance(remapped_sub, inst_name, local_env_id, out_lines);
             } else {
                 std::string new_line = sub_tokens[0] + "_" + inst_name;
-                char kind = std::toupper(static_cast<unsigned char>(sub_tokens[0][0]));
+                char kind = static_cast<char>(std::toupper(static_cast<unsigned char>(sub_tokens[0][0])));
                 for (size_t i = 1; i < sub_tokens.size(); ++i) {
-                    if (i == 1 || i == 2 || ((kind == 'T') && (i == 3 || i == 4))) {
+                    if (kind == 'K' && (i == 1 || i == 2)) {
+                        // Mutual coupling references local inductor names, not electrical nodes
+                        new_line += " " + sub_tokens[i] + "_" + inst_name;
+                    } else if (i == 1 || i == 2 || ((kind == 'T') && (i == 3 || i == 4))) {
                         new_line += " " + map_node(sub_tokens[i]);
                     } else {
                         new_line += " " + sub_tokens[i];
@@ -458,6 +470,26 @@ private:
             if (tokens.size() >= 5) tran.tmax = ExpressionParser::parse_value_with_units(tokens[4], env);
             else tran.tmax = tran.tstep * 2.0;
         } else if (cmd == ".PRINT" || cmd == ".PLOT") {
+            if (tokens.size() >= 3) {
+                std::string mode = to_upper(tokens[1]);
+                if (mode == "NODEV") {
+                    if (tokens.size() >= 4 && to_upper(tokens[3]) != "0" && to_upper(tokens[3]) != "GND") {
+                        print_variables.push_back("V(" + tokens[2] + "," + tokens[3] + ")");
+                    } else {
+                        print_variables.push_back("V(" + tokens[2] + ")");
+                    }
+                    return;
+                } else if (mode == "DEVV") {
+                    print_variables.push_back("V(" + tokens[2] + ")");
+                    return;
+                } else if (mode == "DEVI") {
+                    print_variables.push_back("I(" + tokens[2] + ")");
+                    return;
+                } else if (mode == "PHASE" || mode == "DEVP") {
+                    print_variables.push_back("P(" + tokens[2] + ")");
+                    return;
+                }
+            }
             for (size_t i = 1; i < tokens.size(); ++i) {
                 if (to_upper(tokens[i]) != "TRAN") {
                     print_variables.push_back(tokens[i]);
@@ -498,9 +530,17 @@ private:
 
         for (size_t i = 4; i < tokens.size(); ++i) {
             std::string t = to_upper(tokens[i]);
-            if (t.starts_with("AREA=")) area = ExpressionParser::parse_value_with_units(t.substr(5), env);
-            else if (t.starts_with("IC=")) ic_override = ExpressionParser::parse_value_with_units(t.substr(3), env);
+            if (t.starts_with("AREA=")) {
+                area = ExpressionParser::parse_value_with_units(t.substr(5), env);
+            } else if (t.starts_with("IC=")) {
+                ic_override = ExpressionParser::parse_value_with_units(t.substr(3), env);
+            } else if (i == 4 && t.find('=') == std::string::npos) {
+                // Support standard SPICE/JoSIM positional numeric/param area scaling: B1 1 0 mod 2.5
+                double parsed = ExpressionParser::parse_value_with_units(tokens[i], env);
+                if (parsed > 0.0) area = parsed;
+            }
         }
+        if (area <= 0.0) area = 1.0;
 
         JJModelDef m;
         auto it = models.find(model_name);
@@ -511,7 +551,7 @@ private:
         double rn = m.rn / area;
         double r0 = m.r0 / area;
 
-        jj_table.add_junction(label, pos, neg, ic, cap, rn, r0, m.vg, m.delv, m.phi_off);
+        jj_table.add_junction(label, pos, neg, ic, cap, rn, r0, m.vg, m.delv, m.phi_off, 1.0, 0.0, m.rtype);
         graph.add_edge(label, BranchType::Junction, pos, neg, static_cast<int32_t>(jj_table.count - 1));
     }
 
@@ -536,13 +576,19 @@ private:
         graph.add_edge(label, BranchType::Inductor, pos, neg, static_cast<int32_t>(ind_table.count - 1));
     }
 
-    void parse_mutual(const std::vector<std::string>& tokens, InductorTable<double>& ind_table, const ParamMap* env) {
-        if (tokens.size() < 4) return;
+    bool parse_mutual(const std::vector<std::string>& tokens, InductorTable<double>& ind_table, const ParamMap* env) {
+        if (tokens.size() < 4) return true;
         std::string label = tokens[0];
         std::string l1 = tokens[1];
         std::string l2 = tokens[2];
         double k_val = ExpressionParser::parse_value_with_units(tokens[3], env);
-        ind_table.add_mutual_coupling(label, l1, l2, k_val);
+        if (!ind_table.add_mutual_coupling(label, l1, l2, k_val)) {
+            std::cerr << "[FluxSPICE Error] Invalid mutual inductance card '" << label
+                      << " " << l1 << " " << l2 << " " << k_val
+                      << "' (inductor not found, self-coupled, or |k| >= 1).\n";
+            return false;
+        }
+        return true;
     }
 
     void parse_resistor(const std::vector<std::string>& tokens, CircuitMultigraph& graph, ResistorTable<double>& res_table, const ParamMap* env) {
@@ -591,12 +637,12 @@ private:
             else if (t.starts_with("TD=")) td = ExpressionParser::parse_value_with_units(t.substr(3), env);
         }
 
-        // Register Norton port conductances (1/Z0, noiseless) so TL ports integrate into tree/cutsets cleanly
-        res_table.add_resistor(label + "_Z0_P1", p1, n1, z0, 0.0);
+        // Register Norton port conductances (1/Z0, explicitly noiseless) so TL ports integrate into tree/cutsets cleanly
+        res_table.add_resistor(label + "_Z0_P1", p1, n1, z0, 0.0, true);
         int32_t r1_idx = static_cast<int32_t>(res_table.count - 1);
         graph.add_edge(label + "_Z0_P1", BranchType::Resistor, p1, n1, r1_idx, true);
 
-        res_table.add_resistor(label + "_Z0_P2", p2, n2, z0, 0.0);
+        res_table.add_resistor(label + "_Z0_P2", p2, n2, z0, 0.0, true);
         int32_t r2_idx = static_cast<int32_t>(res_table.count - 1);
         graph.add_edge(label + "_Z0_P2", BranchType::Resistor, p2, n2, r2_idx, true);
 

@@ -30,30 +30,12 @@ inline constexpr NodeId UNASSIGNED_NODE = -1;
 
 // Simulator Analysis Modes
 enum class AnalysisMode : uint8_t {
-    Transient,
-    DC,
-    AdjointSensitivity,
-    MonteCarloBER
-};
-
-// Node connection configuration
-enum class NodeConfig : uint8_t {
-    GND,        // Connected to ground (ignored or special)
-    POSGND,     // Positive node to Ground
-    GNDNEG,     // Ground to Negative node
-    POSNEG      // Floating positive to negative
+    Transient
 };
 
 // Integration algorithm selection
 enum class IntegratorType : uint8_t {
-    RK45_DormandPrince, // Explicit embedded RK4(5) with local error control
-    RadauIIA5,          // Implicit 5th order L-stable stiff integrator
-    KenCarp4,           // Implicit-Explicit (IMEX) Additive Runge-Kutta
-    Gear2               // 2nd-order backward differentiation formula
+    RK45_DormandPrince  // Explicit embedded RK5(4) Dormand-Prince with local error control
 };
-
-// 64-byte aligned vector allocation helper for AVX-512 / GPU streaming
-template <typename T>
-using AlignedVector = std::vector<T>;
 
 } // namespace fluxspice

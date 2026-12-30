@@ -71,13 +71,24 @@ private:
     // source_idx -> list of (chord_idx, coeff) such that chord_flux[c] += coeff * I_source(t)
     std::vector<std::vector<BiasFluxTerm>> current_source_flux_terms_;
 
-    // Tree inductor metadata for exact V_{LT} = L_T * dI_{LT}/dt voltage reconstruction
+    // Tree inductor metadata for exact V_{LT} = L_T * dI_{LT}/dt + sum M * dI_m/dt voltage reconstruction
     std::vector<T> lt_inductance_;
     struct SrcLtTerm {
         uint32_t lt_idx;
         T dir;
     };
     std::vector<std::vector<SrcLtTerm>> current_source_lt_terms_;
+
+    struct MutualTerm {
+        uint8_t other_is_tree;
+        uint32_t other_local_idx;
+        T mutual_val;
+    };
+    std::vector<std::vector<MutualTerm>> lt_mutual_terms_;
+    size_t num_total_ind_ = 0;
+    std::vector<uint8_t> ind_is_tree_;
+    std::vector<uint32_t> ind_local_idx_;
+    mutable std::vector<T> di_lt_buf_;
 
     // Uncoupled fast path: inv_L_diag_[c] = 1.0 / L_c
     std::vector<T> inv_L_diag_;
@@ -111,17 +122,18 @@ private:
 
 public:
     // Backward-compatible 4-argument build
-    void build(
+    bool build(
         const CircuitMultigraph& graph,
         const SpanningTree& tree,
         const JJTable<T>& jj_table,
         const InductorTable<T>& ind_table)
     {
-        build_full(graph, tree, jj_table, ind_table, nullptr, nullptr, nullptr);
+        return build_full(graph, tree, jj_table, ind_table, nullptr, nullptr, nullptr);
     }
 
-    // Full build supporting C, R_T, V sources, I sources through L_T, and trapped flux
-    void build_full(
+    // Full build supporting C, R_T, V/P sources, I sources through L_T, and trapped flux.
+    // Returns false if the effective inductance matrix L_tilde is singular or not SPD.
+    bool build_full(
         const CircuitMultigraph& graph,
         const SpanningTree& tree,
         const JJTable<T>& jj_table,
@@ -192,8 +204,16 @@ public:
         current_source_flux_terms_.assign(num_sources_, {});
         lt_inductance_.assign(num_tree_ind_, T(0));
         current_source_lt_terms_.assign(num_sources_, {});
+        lt_mutual_terms_.assign(num_tree_ind_, {});
+        di_lt_buf_.assign(num_tree_ind_, T(0));
+        num_total_ind_ = ind_table.count;
+        ind_is_tree_.assign(ind_table.count, 0);
+        ind_local_idx_.assign(ind_table.count, 0);
         for (uint32_t lt = 0; lt < num_tree_ind_; ++lt) {
-            lt_inductance_[lt] = std::max<T>(ind_table.inductance[lt_to_ind_idx[lt]], T(1e-18));
+            size_t idx = lt_to_ind_idx[lt];
+            lt_inductance_[lt] = std::max<T>(ind_table.inductance[idx], T(1e-18));
+            ind_is_tree_[idx] = 1;
+            ind_local_idx_[idx] = lt;
         }
         inv_L_diag_.assign(num_ind_chords_, T(0));
         is_coupled_chord_.assign(num_ind_chords_, 0);
@@ -206,18 +226,40 @@ public:
         chord_flux_buf_.assign(num_ind_chords_, T(0));
         chord_current_buf_.assign(num_ind_chords_, T(0));
 
+        // Even when there are no chord inductors, still record L_T <-> I_src and L_T <-> L_T mutual terms
         if (num_ind_chords_ == 0) {
-            return;
+            for (const auto& mp : ind_table.mutual_pairs) {
+                if (mp.ind1_idx >= ind_table.count || mp.ind2_idx >= ind_table.count) continue;
+                if (ind_is_tree_[mp.ind1_idx]) {
+                    lt_mutual_terms_[ind_local_idx_[mp.ind1_idx]].push_back(
+                        {ind_is_tree_[mp.ind2_idx], ind_local_idx_[mp.ind2_idx], mp.mutual_val});
+                }
+                if (ind_is_tree_[mp.ind2_idx]) {
+                    lt_mutual_terms_[ind_local_idx_[mp.ind2_idx]].push_back(
+                        {ind_is_tree_[mp.ind1_idx], ind_local_idx_[mp.ind1_idx], mp.mutual_val});
+                }
+            }
+            if (src_table && num_tree_ind_ > 0) {
+                for (int32_t eid : tree.chord_edges()) {
+                    const auto& se = graph.edges()[eid];
+                    if (se.type != BranchType::CurrentSource) continue;
+                    uint32_t s_idx = static_cast<uint32_t>(se.device_table_index);
+                    if (s_idx >= num_sources_) continue;
+                    auto path_i = tree.find_tree_path(se.v, se.u, graph.num_nodes());
+                    for (const auto& [tree_eid, dir] : path_i) {
+                        auto itl = edge_to_lt.find(tree_eid);
+                        if (itl != edge_to_lt.end()) {
+                            current_source_lt_terms_[s_idx].push_back({itl->second, static_cast<T>(dir)});
+                        }
+                    }
+                }
+            }
+            return true;
         }
 
-        // Map inductor table index -> (is_tree, local_idx)
-        std::vector<uint8_t> ind_is_tree(ind_table.count, 0);
-        std::vector<uint32_t> ind_local_idx(ind_table.count, 0);
-        for (uint32_t lt = 0; lt < num_tree_ind_; ++lt) {
-            size_t idx = lt_to_ind_idx[lt];
-            ind_is_tree[idx] = 1;
-            ind_local_idx[idx] = lt;
-        }
+        // Alias local views for readability
+        auto& ind_is_tree = ind_is_tree_;
+        auto& ind_local_idx = ind_local_idx_;
 
         // Trace fundamental loops for each chord inductor
         for (size_t col = 0; col < num_ind_chords_; ++col) {
@@ -258,6 +300,19 @@ public:
             // Any chord whose loop traverses a tree inductor must be solved in the coupled SPD system
             if (!chord_tree_inds_[col].empty()) {
                 is_coupled_chord_[col] = 1;
+            }
+        }
+
+        // Record mutual coupling terms incident on tree inductors for exact V_LT reconstruction
+        for (const auto& mp : ind_table.mutual_pairs) {
+            if (mp.ind1_idx >= ind_table.count || mp.ind2_idx >= ind_table.count) continue;
+            if (ind_is_tree[mp.ind1_idx]) {
+                lt_mutual_terms_[ind_local_idx[mp.ind1_idx]].push_back(
+                    {ind_is_tree[mp.ind2_idx], ind_local_idx[mp.ind2_idx], mp.mutual_val});
+            }
+            if (ind_is_tree[mp.ind2_idx]) {
+                lt_mutual_terms_[ind_local_idx[mp.ind2_idx]].push_back(
+                    {ind_is_tree[mp.ind1_idx], ind_local_idx[mp.ind1_idx], mp.mutual_val});
             }
         }
 
@@ -406,7 +461,10 @@ public:
                     uint32_t c = coupled_chords[nodes[0]];
                     T sum_diag = T(0);
                     for (const auto& tr : comp_triplets[r]) sum_diag += tr.val;
-                    inv_L_diag_[c] = T(1) / std::max<T>(sum_diag, T(1e-18));
+                    if (!std::isfinite(sum_diag) || sum_diag <= T(1e-30)) {
+                        return false;
+                    }
+                    inv_L_diag_[c] = T(1) / sum_diag;
                     is_coupled_chord_[c] = 0;
                 } else if (nodes.size() <= 16) {
                     const int n = static_cast<int>(nodes.size());
@@ -414,53 +472,60 @@ public:
                     for (const auto& tr : comp_triplets[r]) {
                         mat[static_cast<size_t>(tr.row * n + tr.col)] += tr.val;
                     }
-                    // Invert small dense SPD matrix in place (Gauss-Jordan)
+                    // Dense Cholesky factorization L * L^T = mat (strictly enforces SPD!)
+                    std::vector<T> L(static_cast<size_t>(n * n), T(0));
+                    for (int i = 0; i < n; ++i) {
+                        for (int j = 0; j <= i; ++j) {
+                            T s = T(0.5) * (mat[static_cast<size_t>(i * n + j)] + mat[static_cast<size_t>(j * n + i)]);
+                            for (int k = 0; k < j; ++k) {
+                                s -= L[static_cast<size_t>(i * n + k)] * L[static_cast<size_t>(j * n + k)];
+                            }
+                            if (i == j) {
+                                if (!std::isfinite(s) || s <= T(1e-30)) {
+                                    return false;
+                                }
+                                L[static_cast<size_t>(i * n + i)] = std::sqrt(s);
+                            } else {
+                                L[static_cast<size_t>(i * n + j)] = s / L[static_cast<size_t>(j * n + j)];
+                            }
+                        }
+                    }
+                    // Invert lower-triangular L -> Linv, then A^{-1} = Linv^T * Linv
+                    std::vector<T> Linv(static_cast<size_t>(n * n), T(0));
+                    for (int i = 0; i < n; ++i) {
+                        Linv[static_cast<size_t>(i * n + i)] = T(1) / L[static_cast<size_t>(i * n + i)];
+                        for (int j = i + 1; j < n; ++j) {
+                            T s = T(0);
+                            for (int k = i; k < j; ++k) {
+                                s -= L[static_cast<size_t>(j * n + k)] * Linv[static_cast<size_t>(k * n + i)];
+                            }
+                            Linv[static_cast<size_t>(j * n + i)] = s / L[static_cast<size_t>(j * n + j)];
+                        }
+                    }
                     std::vector<T> inv(static_cast<size_t>(n * n), T(0));
-                    for (int i = 0; i < n; ++i) inv[static_cast<size_t>(i * n + i)] = T(1);
-                    bool ok = true;
-                    for (int col = 0; col < n; ++col) {
-                        int piv = col;
-                        T best = std::abs(mat[static_cast<size_t>(col * n + col)]);
-                        for (int row = col + 1; row < n; ++row) {
-                            T v = std::abs(mat[static_cast<size_t>(row * n + col)]);
-                            if (v > best) { best = v; piv = row; }
-                        }
-                        if (best < T(1e-30)) { ok = false; break; }
-                        if (piv != col) {
-                            for (int j = 0; j < n; ++j) {
-                                std::swap(mat[static_cast<size_t>(col * n + j)], mat[static_cast<size_t>(piv * n + j)]);
-                                std::swap(inv[static_cast<size_t>(col * n + j)], inv[static_cast<size_t>(piv * n + j)]);
-                            }
-                        }
-                        T diag = mat[static_cast<size_t>(col * n + col)];
+                    for (int i = 0; i < n; ++i) {
                         for (int j = 0; j < n; ++j) {
-                            mat[static_cast<size_t>(col * n + j)] /= diag;
-                            inv[static_cast<size_t>(col * n + j)] /= diag;
-                        }
-                        for (int row = 0; row < n; ++row) {
-                            if (row == col) continue;
-                            T fac = mat[static_cast<size_t>(row * n + col)];
-                            if (fac == T(0)) continue;
-                            for (int j = 0; j < n; ++j) {
-                                mat[static_cast<size_t>(row * n + j)] -= fac * mat[static_cast<size_t>(col * n + j)];
-                                inv[static_cast<size_t>(row * n + j)] -= fac * inv[static_cast<size_t>(col * n + j)];
+                            T s = T(0);
+                            for (int k = std::max(i, j); k < n; ++k) {
+                                s += Linv[static_cast<size_t>(k * n + i)] * Linv[static_cast<size_t>(k * n + j)];
                             }
+                            inv[static_cast<size_t>(i * n + j)] = s;
                         }
                     }
-                    if (ok) {
-                        SmallDenseBlock sb;
-                        sb.chords.reserve(nodes.size());
-                        for (int32_t v : nodes) sb.chords.push_back(coupled_chords[v]);
-                        sb.inv = std::move(inv);
-                        coupled_dim_ += nodes.size();
-                        coupled_nnz_ += nodes.size() * nodes.size();
-                        small_blocks_.push_back(std::move(sb));
-                    }
+                    SmallDenseBlock sb;
+                    sb.chords.reserve(nodes.size());
+                    for (int32_t v : nodes) sb.chords.push_back(coupled_chords[v]);
+                    sb.inv = std::move(inv);
+                    coupled_dim_ += nodes.size();
+                    coupled_nnz_ += nodes.size() * nodes.size();
+                    small_blocks_.push_back(std::move(sb));
                 } else {
                     auto lb = std::make_unique<LargeSparseBlock>();
                     lb->chords.reserve(nodes.size());
                     for (int32_t v : nodes) lb->chords.push_back(coupled_chords[v]);
-                    lb->chol.factorize(nodes.size(), comp_triplets[r]);
+                    if (!lb->chol.factorize(nodes.size(), comp_triplets[r])) {
+                        return false;
+                    }
                     lb->rhs_buf.assign(nodes.size(), T(0));
                     lb->sol_buf.assign(nodes.size(), T(0));
                     coupled_dim_ += nodes.size();
@@ -551,6 +616,8 @@ public:
             jj_chord_items_.insert(jj_chord_items_.end(), jj_chords_[j].begin(), jj_chords_[j].end());
             std::vector<ChordRef>().swap(jj_chords_[j]);
         }
+
+        return true;
     }
 
     // Legacy 2-argument evaluation (JJs only, no C/R_T/V/I_b)
@@ -700,7 +767,7 @@ public:
         }
     }
 
-    // Reconstruct tree inductor branch voltages V_LT = L_T * dI_LT/dt at committed state
+    // Reconstruct tree inductor branch voltages V_LT = L_T * dI_LT/dt + sum M * dI_m/dt at committed state
     void evaluate_tree_inductor_voltages(
         const T* v_jj,
         const T* v_cap,
@@ -710,86 +777,116 @@ public:
         T* out_v_lt) const noexcept
     {
         if (num_tree_ind_ == 0) return;
-        for (size_t lt = 0; lt < num_tree_ind_; ++lt) out_v_lt[lt] = T(0);
-        if (num_ind_chords_ == 0) {
+        for (size_t lt = 0; lt < num_tree_ind_; ++lt) {
+            out_v_lt[lt] = T(0);
+            di_lt_buf_[lt] = T(0);
+        }
+
+        if (num_ind_chords_ > 0) {
+            for (size_t c = 0; c < num_ind_chords_; ++c) {
+                T v_sum = T(0);
+                const uint32_t beg = chord_jj_offsets_[c];
+                const uint32_t end = chord_jj_offsets_[c + 1];
+                for (uint32_t k = beg; k < end; ++k) {
+                    const auto& ref = chord_jj_items_[k];
+                    v_sum += static_cast<T>(ref.sign) * v_jj[ref.idx];
+                }
+                if (v_cap) {
+                    for (const auto& ref : chord_caps_[c]) v_sum += static_cast<T>(ref.sign) * v_cap[ref.idx];
+                }
+                if (v_rt) {
+                    for (const auto& ref : chord_tree_res_[c]) v_sum += static_cast<T>(ref.sign) * v_rt[ref.idx];
+                }
+                if (v_vsrc) {
+                    for (const auto& ref : chord_vsources_[c]) v_sum += static_cast<T>(ref.sign) * v_vsrc[ref.idx];
+                }
+                chord_flux_buf_[c] = v_sum;
+            }
             if (di_bsrc_dt) {
                 for (size_t s = 0; s < num_sources_; ++s) {
-                    for (const auto& term : current_source_lt_terms_[s]) {
-                        out_v_lt[term.lt_idx] += lt_inductance_[term.lt_idx] * term.dir * di_bsrc_dt[s];
+                    if (current_source_flux_terms_[s].empty()) continue;
+                    T di_val = di_bsrc_dt[s];
+                    for (const auto& term : current_source_flux_terms_[s]) {
+                        chord_flux_buf_[term.chord_idx] += term.coeff * di_val;
                     }
                 }
             }
-            return;
-        }
+            for (size_t c = 0; c < num_ind_chords_; ++c) {
+                if (!is_coupled_chord_[c]) {
+                    chord_current_buf_[c] = chord_flux_buf_[c] * inv_L_diag_[c];
+                }
+            }
+            for (size_t b = 0; b < small_blocks_.size(); ++b) {
+                const auto& sb = small_blocks_[b];
+                const int n = static_cast<int>(sb.chords.size());
+                for (int i = 0; i < n; ++i) {
+                    T sum = T(0);
+                    for (int j = 0; j < n; ++j) {
+                        sum += sb.inv[static_cast<size_t>(i * n + j)] * chord_flux_buf_[sb.chords[static_cast<size_t>(j)]];
+                    }
+                    chord_current_buf_[sb.chords[static_cast<size_t>(i)]] = sum;
+                }
+            }
+            for (const auto& lb : large_blocks_) {
+                if (!lb->chol.is_factorized()) continue;
+                const size_t n = lb->chords.size();
+                for (size_t i = 0; i < n; ++i) lb->rhs_buf[i] = chord_flux_buf_[lb->chords[i]];
+                lb->chol.solve(lb->rhs_buf.data(), lb->sol_buf.data());
+                for (size_t i = 0; i < n; ++i) chord_current_buf_[lb->chords[i]] = lb->sol_buf[i];
+            }
 
-        for (size_t c = 0; c < num_ind_chords_; ++c) {
-            T v_sum = T(0);
-            const uint32_t beg = chord_jj_offsets_[c];
-            const uint32_t end = chord_jj_offsets_[c + 1];
-            for (uint32_t k = beg; k < end; ++k) {
-                const auto& ref = chord_jj_items_[k];
-                v_sum += static_cast<T>(ref.sign) * v_jj[ref.idx];
-            }
-            if (v_cap) {
-                for (const auto& ref : chord_caps_[c]) v_sum += static_cast<T>(ref.sign) * v_cap[ref.idx];
-            }
-            if (v_rt) {
-                for (const auto& ref : chord_tree_res_[c]) v_sum += static_cast<T>(ref.sign) * v_rt[ref.idx];
-            }
-            if (v_vsrc) {
-                for (const auto& ref : chord_vsources_[c]) v_sum += static_cast<T>(ref.sign) * v_vsrc[ref.idx];
-            }
-            chord_flux_buf_[c] = v_sum;
-        }
-        if (di_bsrc_dt) {
-            for (size_t s = 0; s < num_sources_; ++s) {
-                if (current_source_flux_terms_[s].empty()) continue;
-                T di_val = di_bsrc_dt[s];
-                for (const auto& term : current_source_flux_terms_[s]) {
-                    chord_flux_buf_[term.chord_idx] += term.coeff * di_val;
+            // dI_LT/dt = -F_{LT, L} * dI_L/dt + D_{T, I} * dI_b/dt
+            for (size_t c = 0; c < num_ind_chords_; ++c) {
+                T di_l = chord_current_buf_[c];
+                for (const auto& ref : chord_tree_inds_[c]) {
+                    di_lt_buf_[ref.idx] -= static_cast<T>(ref.sign) * di_l;
                 }
             }
         }
-        for (size_t c = 0; c < num_ind_chords_; ++c) {
-            if (!is_coupled_chord_[c]) {
-                chord_current_buf_[c] = chord_flux_buf_[c] * inv_L_diag_[c];
-            }
-        }
-        for (size_t b = 0; b < small_blocks_.size(); ++b) {
-            const auto& sb = small_blocks_[b];
-            const int n = static_cast<int>(sb.chords.size());
-            for (int i = 0; i < n; ++i) {
-                T sum = T(0);
-                for (int j = 0; j < n; ++j) {
-                    sum += sb.inv[static_cast<size_t>(i * n + j)] * chord_flux_buf_[sb.chords[static_cast<size_t>(j)]];
-                }
-                chord_current_buf_[sb.chords[static_cast<size_t>(i)]] = sum;
-            }
-        }
-        for (const auto& lb : large_blocks_) {
-            if (!lb->chol.is_factorized()) continue;
-            const size_t n = lb->chords.size();
-            for (size_t i = 0; i < n; ++i) lb->rhs_buf[i] = chord_flux_buf_[lb->chords[i]];
-            lb->chol.solve(lb->rhs_buf.data(), lb->sol_buf.data());
-            for (size_t i = 0; i < n; ++i) chord_current_buf_[lb->chords[i]] = lb->sol_buf[i];
-        }
 
-        // dI_LT/dt = -F_{LT, L} * dI_L/dt + D_{T, I} * dI_b/dt
-        for (size_t c = 0; c < num_ind_chords_; ++c) {
-            T di_l = chord_current_buf_[c];
-            for (const auto& ref : chord_tree_inds_[c]) {
-                out_v_lt[ref.idx] -= static_cast<T>(ref.sign) * di_l;
-            }
-        }
         if (di_bsrc_dt) {
             for (size_t s = 0; s < num_sources_; ++s) {
                 for (const auto& term : current_source_lt_terms_[s]) {
-                    out_v_lt[term.lt_idx] += term.dir * di_bsrc_dt[s];
+                    di_lt_buf_[term.lt_idx] += term.dir * di_bsrc_dt[s];
                 }
             }
         }
+
+        // V_LT = L_T * dI_LT/dt + sum_m M_{LT, m} * dI_m/dt (including mutual coupling to chords & tree inductors)
         for (size_t lt = 0; lt < num_tree_ind_; ++lt) {
-            out_v_lt[lt] *= lt_inductance_[lt];
+            T v = lt_inductance_[lt] * di_lt_buf_[lt];
+            for (const auto& mt : lt_mutual_terms_[lt]) {
+                T di_other = mt.other_is_tree ? di_lt_buf_[mt.other_local_idx]
+                                              : chord_current_buf_[mt.other_local_idx];
+                v += mt.mutual_val * di_other;
+            }
+            out_v_lt[lt] = v;
+        }
+    }
+
+    // Extract branch currents I_L[k] for all inductors (both chords and tree inductors)
+    // Assumes evaluate_injected_currents_full() was just invoked with the same state and i_bsrc.
+    void extract_all_inductor_currents(const T* i_bsrc, std::vector<T>& out_i_ind) const noexcept {
+        out_i_ind.assign(num_total_ind_, T(0));
+        if (num_total_ind_ == 0) return;
+
+        for (size_t lt = 0; lt < num_tree_ind_; ++lt) di_lt_buf_[lt] = T(0);
+        for (size_t c = 0; c < num_ind_chords_; ++c) {
+            T i_l = chord_current_buf_[c];
+            for (const auto& ref : chord_tree_inds_[c]) {
+                di_lt_buf_[ref.idx] -= static_cast<T>(ref.sign) * i_l;
+            }
+        }
+        if (i_bsrc) {
+            for (size_t s = 0; s < num_sources_; ++s) {
+                for (const auto& term : current_source_lt_terms_[s]) {
+                    di_lt_buf_[term.lt_idx] += term.dir * i_bsrc[s];
+                }
+            }
+        }
+        for (size_t k = 0; k < num_total_ind_; ++k) {
+            out_i_ind[k] = ind_is_tree_[k] ? di_lt_buf_[ind_local_idx_[k]]
+                                           : chord_current_buf_[ind_local_idx_[k]];
         }
     }
 

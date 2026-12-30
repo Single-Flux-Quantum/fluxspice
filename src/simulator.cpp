@@ -46,7 +46,11 @@ bool Simulator::load_netlist(const std::string& filepath) {
     }
 
     // 2. Build Topological Loop Projection Tensor
-    loop_proj.build_full(graph, tree, jj_table, ind_table, &cap_table, &res_table, &src_table);
+    if (!loop_proj.build_full(graph, tree, jj_table, ind_table, &cap_table, &res_table, &src_table)) {
+        std::cerr << "[FluxSPICE Error] Singular or non-positive-definite inductance matrix L_tilde "
+                     "(check mutual coupling K factors).\n";
+        return false;
+    }
 
     return true;
 }
@@ -68,7 +72,7 @@ bool Simulator::run_transient() {
     results.dt_min_warnings = 0;
     results.state_dimension = 0;
 
-    tx_table.reset_histories();
+    tx_table.reset_histories(parser.tran.tstep);
 
     // Build ODE Evaluator & Adaptive Integrator
     ODEStateEvaluator<double> evaluator(
@@ -92,9 +96,25 @@ bool Simulator::run_transient() {
         for (char& ch : s) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         return s;
     };
+    auto trim_str = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t");
+        if (a == std::string::npos) return std::string{};
+        size_t b = s.find_last_not_of(" \t");
+        return s.substr(a, b - a + 1);
+    };
     std::vector<uint8_t> track_jj(n_jj, record_all_default ? 1 : 0);
     std::vector<uint8_t> track_cap(n_cap, record_all_default ? 1 : 0);
     std::vector<std::pair<NodeId, std::string>> tracked_nodes;
+    struct DiffNodeProbe {
+        NodeId n1;
+        NodeId n2;
+        std::string label;
+    };
+    std::vector<DiffNodeProbe> tracked_diff_nodes;
+    std::vector<std::pair<size_t, std::string>> tracked_ind_currents;
+    std::vector<std::pair<size_t, std::string>> tracked_res_currents;
+    std::vector<std::pair<size_t, std::string>> tracked_src_currents;
+    std::vector<std::pair<size_t, std::string>> tracked_jj_currents;
 
     if (!parser.print_variables.empty()) {
         std::unordered_map<std::string, size_t> jj_name_map;
@@ -105,6 +125,18 @@ bool Simulator::run_transient() {
         cap_name_map.reserve(n_cap);
         for (size_t c = 0; c < n_cap; ++c) cap_name_map[to_upper_str(cap_table.labels[c])] = c;
 
+        std::unordered_map<std::string, size_t> ind_name_map;
+        ind_name_map.reserve(ind_table.count);
+        for (size_t k = 0; k < ind_table.count; ++k) ind_name_map[to_upper_str(ind_table.labels[k])] = k;
+
+        std::unordered_map<std::string, size_t> res_name_map;
+        res_name_map.reserve(res_table.count);
+        for (size_t r = 0; r < res_table.count; ++r) res_name_map[to_upper_str(res_table.labels[r])] = r;
+
+        std::unordered_map<std::string, size_t> src_name_map;
+        src_name_map.reserve(src_table.count);
+        for (size_t s = 0; s < src_table.count; ++s) src_name_map[to_upper_str(src_table.labels[s])] = s;
+
         std::unordered_map<std::string, NodeId> node_name_map;
         node_name_map.reserve(graph.num_nodes());
         for (size_t nid = 0; nid < graph.num_nodes(); ++nid) {
@@ -114,8 +146,17 @@ bool Simulator::run_transient() {
         for (const auto& var : parser.print_variables) {
             std::string u = to_upper_str(var);
             if ((u.starts_with("V(") || u.starts_with("P(")) && u.back() == ')') {
-                std::string inner_u = u.substr(2, u.size() - 3);
-                if (auto itj = jj_name_map.find(inner_u); itj != jj_name_map.end()) {
+                std::string inner_u = trim_str(u.substr(2, u.size() - 3));
+                size_t comma = inner_u.find(',');
+                if (u.starts_with("V(") && comma != std::string::npos) {
+                    std::string s1 = trim_str(inner_u.substr(0, comma));
+                    std::string s2 = trim_str(inner_u.substr(comma + 1));
+                    auto it1 = node_name_map.find(s1);
+                    auto it2 = node_name_map.find(s2);
+                    if (it1 != node_name_map.end() && it2 != node_name_map.end()) {
+                        tracked_diff_nodes.push_back({it1->second, it2->second, var});
+                    }
+                } else if (auto itj = jj_name_map.find(inner_u); itj != jj_name_map.end()) {
                     track_jj[itj->second] = 1;
                 } else if (u.starts_with("V(")) {
                     if (auto itc = cap_name_map.find(inner_u); itc != cap_name_map.end()) {
@@ -123,6 +164,17 @@ bool Simulator::run_transient() {
                     } else if (auto itn = node_name_map.find(inner_u); itn != node_name_map.end()) {
                         tracked_nodes.push_back({itn->second, "V(" + graph.get_node_name(itn->second) + ")"});
                     }
+                }
+            } else if (u.starts_with("I(") && u.back() == ')') {
+                std::string inner_u = trim_str(u.substr(2, u.size() - 3));
+                if (auto itl = ind_name_map.find(inner_u); itl != ind_name_map.end()) {
+                    tracked_ind_currents.push_back({itl->second, "I(" + ind_table.labels[itl->second] + ")"});
+                } else if (auto itr = res_name_map.find(inner_u); itr != res_name_map.end()) {
+                    tracked_res_currents.push_back({itr->second, "I(" + res_table.labels[itr->second] + ")"});
+                } else if (auto its = src_name_map.find(inner_u); its != src_name_map.end()) {
+                    tracked_src_currents.push_back({its->second, "I(" + src_table.labels[its->second] + ")"});
+                } else if (auto itj = jj_name_map.find(inner_u); itj != jj_name_map.end()) {
+                    tracked_jj_currents.push_back({itj->second, "I(" + jj_table.labels[itj->second] + ")"});
                 }
             }
         }
@@ -141,7 +193,15 @@ bool Simulator::run_transient() {
     std::vector<std::vector<double>> volt_traces(tracked_jj_indices.size());
     std::vector<std::vector<double>> cap_volt_traces(tracked_cap_indices.size());
     std::vector<std::vector<double>> node_volt_traces(tracked_nodes.size());
+    std::vector<std::vector<double>> diff_volt_traces(tracked_diff_nodes.size());
+    std::vector<std::vector<double>> ind_curr_traces(tracked_ind_currents.size());
+    std::vector<std::vector<double>> res_curr_traces(tracked_res_currents.size());
+    std::vector<std::vector<double>> src_curr_traces(tracked_src_currents.size());
+    std::vector<std::vector<double>> jj_curr_traces(tracked_jj_currents.size());
     std::vector<double> node_v_buf;
+    std::vector<double> ind_i_buf;
+    std::vector<double> rhs_probe_buf;
+    const bool need_node_voltages = !tracked_nodes.empty() || !tracked_diff_nodes.empty() || !tracked_res_currents.empty();
 
     // Initialize state: phi_J = 0, v_J = 0, phi_C = 0, v_C = initial_voltage, phi_RT = 0
     double* y0 = ring_buffer.current_state();
@@ -161,6 +221,13 @@ bool Simulator::run_transient() {
     double dt = parser.tran.tstep;
     double dt_min = 1e-16; // 0.1 fs minimum step floor
     double dt_max = parser.tran.tmax;
+    if (tx_table.count > 0) {
+        double min_td = tx_table.min_delay();
+        if (min_td > 0.0) {
+            dt_max = std::min(dt_max, 0.5 * min_td);
+            dt = std::min(dt, dt_max);
+        }
+    }
 
     size_t est_steps = (dt > 0.0) ? static_cast<size_t>((tstop - parser.tran.tstart) / dt) + 32 : 1000;
     results.time_axis.reserve(est_steps);
@@ -172,29 +239,72 @@ bool Simulator::run_transient() {
         cap_volt_traces[idx].reserve(est_steps);
     }
     for (auto& nv : node_volt_traces) nv.reserve(est_steps);
+    for (auto& dv : diff_volt_traces) dv.reserve(est_steps);
+    for (auto& ic : ind_curr_traces) ic.reserve(est_steps);
+    for (auto& rc : res_curr_traces) rc.reserve(est_steps);
+    for (auto& sc : src_curr_traces) sc.reserve(est_steps);
+    for (auto& jc : jj_curr_traces) jc.reserve(est_steps);
+
+    auto record_sample = [&](double t_now, const double* y_now) {
+        results.time_axis.push_back(t_now);
+        for (size_t idx = 0; idx < tracked_jj_indices.size(); ++idx) {
+            size_t j = tracked_jj_indices[idx];
+            phase_traces[idx].push_back(y_now[j]);
+            volt_traces[idx].push_back(y_now[n_jj + j]);
+        }
+        for (size_t idx = 0; idx < tracked_cap_indices.size(); ++idx) {
+            size_t c = tracked_cap_indices[idx];
+            cap_volt_traces[idx].push_back(y_now[2 * n_jj + n_cap + c]);
+        }
+        if (need_node_voltages) {
+            evaluator.compute_node_voltages(t_now, y_now, node_v_buf);
+            for (size_t k = 0; k < tracked_nodes.size(); ++k) {
+                node_volt_traces[k].push_back(node_v_buf[tracked_nodes[k].first]);
+            }
+            for (size_t k = 0; k < tracked_diff_nodes.size(); ++k) {
+                diff_volt_traces[k].push_back(node_v_buf[tracked_diff_nodes[k].n1] - node_v_buf[tracked_diff_nodes[k].n2]);
+            }
+            for (size_t k = 0; k < tracked_res_currents.size(); ++k) {
+                size_t r_idx = tracked_res_currents[k].first;
+                double vr = node_v_buf[res_table.node_pos[r_idx]] - node_v_buf[res_table.node_neg[r_idx]];
+                res_curr_traces[k].push_back(vr * res_table.conductance[r_idx]);
+            }
+        }
+        if (!tracked_ind_currents.empty()) {
+            evaluator.compute_inductor_currents(t_now, y_now, ind_i_buf);
+            for (size_t k = 0; k < tracked_ind_currents.size(); ++k) {
+                ind_curr_traces[k].push_back(ind_i_buf[tracked_ind_currents[k].first]);
+            }
+        }
+        if (!tracked_src_currents.empty()) {
+            for (size_t k = 0; k < tracked_src_currents.size(); ++k) {
+                size_t s_idx = tracked_src_currents[k].first;
+                double val = (src_table.source_kind[s_idx] == 'I') ? src_table.waveforms[s_idx].evaluate(t_now) : 0.0;
+                src_curr_traces[k].push_back(val);
+            }
+        }
+        if (!tracked_jj_currents.empty()) {
+            rhs_probe_buf.assign(state_dim, 0.0);
+            evaluator.evaluate_rhs(t_now, y_now, rhs_probe_buf.data());
+            for (size_t k = 0; k < tracked_jj_currents.size(); ++k) {
+                size_t j = tracked_jj_currents[k].first;
+                double isc = 0.0, iqp = 0.0, gqp = 0.0;
+                jj_table.evaluate(j, y_now[j], y_now[n_jj + j], isc, iqp, gqp);
+                double icap = jj_table.Cap[j] * rhs_probe_buf[n_jj + j];
+                jj_curr_traces[k].push_back(isc + iqp + icap);
+            }
+        }
+    };
 
     size_t step_count = 0;
     size_t accepted_count = 0;
     size_t rejected_count = 0;
     size_t dt_min_warn_count = 0;
 
-    // Record initial state at t = 0
+    // Record initial state at t = 0 (only into output traces if tstart <= 0)
     evaluator.record_accepted_tx_ports(0.0, y0, tx_table);
-    if (!tracked_nodes.empty()) {
-        evaluator.compute_node_voltages(0.0, y0, node_v_buf);
-    }
-    results.time_axis.push_back(0.0);
-    for (size_t idx = 0; idx < tracked_jj_indices.size(); ++idx) {
-        size_t j = tracked_jj_indices[idx];
-        phase_traces[idx].push_back(y0[j]);
-        volt_traces[idx].push_back(y0[n_jj + j]);
-    }
-    for (size_t idx = 0; idx < tracked_cap_indices.size(); ++idx) {
-        size_t c = tracked_cap_indices[idx];
-        cap_volt_traces[idx].push_back(y0[2 * n_jj + n_cap + c]);
-    }
-    for (size_t k = 0; k < tracked_nodes.size(); ++k) {
-        node_volt_traces[k].push_back(node_v_buf[tracked_nodes[k].first]);
+    if (0.0 >= parser.tran.tstart) {
+        record_sample(0.0, y0);
     }
 
     const bool noise_active = cli_override_noise ? cli_enable_noise : parser.tran.enable_noise;
@@ -207,7 +317,6 @@ bool Simulator::run_transient() {
         double dt_step = dt;
         if (t + dt_step > tstop) {
             dt_step = tstop - t;
-            integrator.reset_fsal();
         }
 
         size_t step_rejs = 0;
@@ -223,29 +332,18 @@ bool Simulator::run_transient() {
             ++dt_min_warn_count;
         }
 
-        if (ok) {
-            ++accepted_count;
-            const double* y_curr = ring_buffer.current_state();
-            evaluator.record_accepted_tx_ports(t, y_curr, tx_table);
+        if (!ok) {
+            std::cerr << "[FluxSPICE Error] Numerical instability: non-finite state encountered at t = "
+                      << t << " s (dt = " << dt << " s). Aborting transient run.\n";
+            return false;
+        }
 
-            if (t >= parser.tran.tstart) {
-                results.time_axis.push_back(t);
-                for (size_t idx = 0; idx < tracked_jj_indices.size(); ++idx) {
-                    size_t j = tracked_jj_indices[idx];
-                    phase_traces[idx].push_back(y_curr[j]);
-                    volt_traces[idx].push_back(y_curr[n_jj + j]);
-                }
-                for (size_t idx = 0; idx < tracked_cap_indices.size(); ++idx) {
-                    size_t c = tracked_cap_indices[idx];
-                    cap_volt_traces[idx].push_back(y_curr[2 * n_jj + n_cap + c]);
-                }
-                if (!tracked_nodes.empty()) {
-                    evaluator.compute_node_voltages(t, y_curr, node_v_buf);
-                    for (size_t k = 0; k < tracked_nodes.size(); ++k) {
-                        node_volt_traces[k].push_back(node_v_buf[tracked_nodes[k].first]);
-                    }
-                }
-            }
+        ++accepted_count;
+        const double* y_curr = ring_buffer.current_state();
+        evaluator.record_accepted_tx_ports(t, y_curr, tx_table);
+
+        if (t >= parser.tran.tstart) {
+            record_sample(t, y_curr);
         }
 
         if (dt < 1e-18) {
@@ -266,6 +364,21 @@ bool Simulator::run_transient() {
     }
     for (size_t k = 0; k < tracked_nodes.size(); ++k) {
         results.traces[tracked_nodes[k].second] = std::move(node_volt_traces[k]);
+    }
+    for (size_t k = 0; k < tracked_diff_nodes.size(); ++k) {
+        results.traces[tracked_diff_nodes[k].label] = std::move(diff_volt_traces[k]);
+    }
+    for (size_t k = 0; k < tracked_ind_currents.size(); ++k) {
+        results.traces[tracked_ind_currents[k].second] = std::move(ind_curr_traces[k]);
+    }
+    for (size_t k = 0; k < tracked_res_currents.size(); ++k) {
+        results.traces[tracked_res_currents[k].second] = std::move(res_curr_traces[k]);
+    }
+    for (size_t k = 0; k < tracked_src_currents.size(); ++k) {
+        results.traces[tracked_src_currents[k].second] = std::move(src_curr_traces[k]);
+    }
+    for (size_t k = 0; k < tracked_jj_currents.size(); ++k) {
+        results.traces[tracked_jj_currents[k].second] = std::move(jj_curr_traces[k]);
     }
 
     auto end_time = std::chrono::high_resolution_clock::now();
@@ -294,9 +407,11 @@ bool Simulator::export_csv(const std::string& output_csv_path) const {
     std::vector<const std::vector<double>*> col_ptrs;
 
     if (!parser.print_variables.empty()) {
+        std::unordered_set<std::string> seen;
         for (const auto& var : parser.print_variables) {
             std::string upper_var = var;
-            for (char& c : upper_var) c = std::toupper(c);
+            for (char& c : upper_var) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (!seen.insert(upper_var).second) continue;
 
             auto it = results.traces.find(upper_var);
             if (it != results.traces.end()) {
@@ -305,7 +420,7 @@ bool Simulator::export_csv(const std::string& output_csv_path) const {
             } else {
                 for (const auto& [name, vec] : results.traces) {
                     std::string u_name = name;
-                    for (char& c : u_name) c = std::toupper(c);
+                    for (char& c : u_name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
                     if (u_name == upper_var) {
                         keys.push_back(name);
                         col_ptrs.push_back(&vec);
@@ -316,11 +431,15 @@ bool Simulator::export_csv(const std::string& output_csv_path) const {
         }
     }
 
-    // Fallback if no matching print variables specified
+    // Fallback if no matching print variables specified (deterministic sorted column order)
     if (keys.empty()) {
-        for (const auto& [name, vec] : results.traces) {
+        std::vector<std::string> sorted_names;
+        sorted_names.reserve(results.traces.size());
+        for (const auto& [name, _] : results.traces) sorted_names.push_back(name);
+        std::sort(sorted_names.begin(), sorted_names.end());
+        for (const auto& name : sorted_names) {
             keys.push_back(name);
-            col_ptrs.push_back(&vec);
+            col_ptrs.push_back(&results.traces.at(name));
         }
     }
 

@@ -54,30 +54,43 @@ struct TransmissionLineTable {
         port1_res_idx.push_back(r1_idx);
         port2_res_idx.push_back(r2_idx);
 
-        // Required ring buffer size: ceil(td / dt_min) * 4 + 64 safety margin for adaptive steps
-        size_t ring_size = static_cast<size_t>(std::ceil(td_val / std::max<T>(min_timestep, 1e-15))) * 4 + 64;
-        ring_size = std::max<size_t>(ring_size, 256);
+        // Compact initial capacity sized to nominal step (grows dynamically if adaptive steps shrink)
+        size_t ring_size = static_cast<size_t>(std::ceil(td_val / std::max<T>(min_timestep, 1e-13))) * 4 + 64;
+        ring_size = std::clamp<size_t>(ring_size, 256, 8192);
+        T window = td_val + T(8) * std::max<T>(min_timestep, 1e-13);
 
-        v1_history.emplace_back(ring_size, 0.0);
-        i1_history.emplace_back(ring_size, 0.0);
-        v2_history.emplace_back(ring_size, 0.0);
-        i2_history.emplace_back(ring_size, 0.0);
+        v1_history.emplace_back(ring_size, 0.0, window);
+        i1_history.emplace_back(ring_size, 0.0, window);
+        v2_history.emplace_back(ring_size, 0.0, window);
+        i2_history.emplace_back(ring_size, 0.0, window);
 
         ++count;
     }
 
-    void reset_histories() noexcept {
+    [[nodiscard]] T min_delay() const noexcept {
+        T min_td = T(0);
         for (size_t k = 0; k < count; ++k) {
-            size_t cap = std::max<size_t>(static_cast<size_t>(std::ceil(td[k] / 1e-15)) + 64, 256);
-            cap = std::min<size_t>(cap, 1 << 20);
-            v1_history[k].resize(cap);
-            i1_history[k].resize(cap);
-            v2_history[k].resize(cap);
-            i2_history[k].resize(cap);
+            if (td[k] > T(0) && (min_td == T(0) || td[k] < min_td)) {
+                min_td = td[k];
+            }
+        }
+        return min_td;
+    }
+
+    void reset_histories(T nominal_dt = T(0.25e-12)) {
+        const T safe_dt = std::max<T>(nominal_dt, T(1e-13));
+        for (size_t k = 0; k < count; ++k) {
+            size_t cap = static_cast<size_t>(std::ceil(td[k] / safe_dt)) * 4 + 64;
+            cap = std::clamp<size_t>(cap, 256, 8192);
+            T window = td[k] + T(8) * safe_dt;
+            v1_history[k].resize(cap, T(0), window);
+            i1_history[k].resize(cap, T(0), window);
+            v2_history[k].resize(cap, T(0), window);
+            i2_history[k].resize(cap, T(0), window);
         }
     }
 
-    void push_accepted(size_t idx, T t, T v1, T i1, T v2, T i2) noexcept {
+    void push_accepted(size_t idx, T t, T v1, T i1, T v2, T i2) {
         v1_history[idx].push(t, v1);
         i1_history[idx].push(t, i1);
         v2_history[idx].push(t, v2);

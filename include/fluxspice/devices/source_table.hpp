@@ -95,10 +95,54 @@ struct SourceWaveform {
         return 0.0;
     }
 
-    // Time derivative d(waveform)/dt (for exact tree-inductor voltage reconstruction L_T * dI/dt)
+    // Analytical time derivative d(waveform)/dt (for exact Phase sources and L_T * dI/dt reconstruction)
     [[nodiscard]] T evaluate_derivative(T t) const noexcept {
-        const T eps = T(1e-16);
-        return (evaluate(t + eps) - evaluate(t - eps)) / (T(2) * eps);
+        switch (type) {
+            case WaveformType::DC:
+                return T(0);
+
+            case WaveformType::PWL: {
+                if (pwl_time.size() < 2) return T(0);
+                if (t < pwl_time.front() || t >= pwl_time.back()) return T(0);
+                auto it = std::upper_bound(pwl_time.begin(), pwl_time.end(), t);
+                if (it == pwl_time.begin() || it == pwl_time.end()) return T(0);
+                size_t idx2 = static_cast<size_t>(std::distance(pwl_time.begin(), it));
+                size_t idx1 = idx2 - 1;
+                T dt = pwl_time[idx2] - pwl_time[idx1];
+                return (dt > T(0)) ? (pwl_val[idx2] - pwl_val[idx1]) / dt : T(0);
+            }
+
+            case WaveformType::PULSE: {
+                if (t < td) return T(0);
+                T rel_t = t - td;
+                if (per > T(0)) {
+                    rel_t = std::fmod(rel_t, per);
+                    if (rel_t < T(0)) rel_t += per;
+                }
+                if (rel_t < tr) {
+                    return (tr > T(0)) ? (v2 - v1) / tr : T(0);
+                }
+                rel_t -= tr;
+                if (rel_t < pw) {
+                    return T(0);
+                }
+                rel_t -= pw;
+                if (rel_t < tf) {
+                    return (tf > T(0)) ? (v1 - v2) / tf : T(0);
+                }
+                return T(0);
+            }
+
+            case WaveformType::SINUSOID: {
+                if (t < td) return T(0);
+                T rel_t = t - td;
+                T w = static_cast<T>(constants::TWO_PI) * freq;
+                T damping = (theta > T(0)) ? std::exp(-theta * rel_t) : T(1);
+                T arg = w * rel_t + phase_rad;
+                return va * damping * (w * std::cos(arg) - theta * std::sin(arg));
+            }
+        }
+        return T(0);
     }
 
     // Analytical time integral int_0^t waveform(tau) dtau (for Voltage source flux Phi_E(t))
@@ -126,9 +170,9 @@ struct SourceWaveform {
                     T b = std::min<T>(t, t2);
                     if (b > a) {
                         T dt_seg = t2 - t1;
-                        T va = (dt_seg > 0.0) ? pwl_val[i] + (pwl_val[i + 1] - pwl_val[i]) * ((a - t1) / dt_seg) : pwl_val[i + 1];
-                        T vb = (dt_seg > 0.0) ? pwl_val[i] + (pwl_val[i + 1] - pwl_val[i]) * ((b - t1) / dt_seg) : pwl_val[i + 1];
-                        area += 0.5 * (va + vb) * (b - a);
+                        T v_a = (dt_seg > 0.0) ? pwl_val[i] + (pwl_val[i + 1] - pwl_val[i]) * ((a - t1) / dt_seg) : pwl_val[i + 1];
+                        T v_b = (dt_seg > 0.0) ? pwl_val[i] + (pwl_val[i + 1] - pwl_val[i]) * ((b - t1) / dt_seg) : pwl_val[i + 1];
+                        area += 0.5 * (v_a + v_b) * (b - a);
                     }
                     if (t <= t2) return area;
                 }

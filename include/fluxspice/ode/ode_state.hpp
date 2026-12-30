@@ -31,7 +31,9 @@ private:
     };
 
     struct ChordResistor {
-        T conductance;
+        size_t res_idx = 0;
+        T conductance = T(0);
+        bool noiseless = false;
         std::vector<TreeBranchRef> jjs;
         std::vector<TreeBranchRef> caps;
         std::vector<TreeBranchRef> rts;
@@ -61,9 +63,13 @@ private:
 
     // Tree resistors & parallel shunt conductance fast-path
     std::vector<size_t> rt_res_indices_;
+    std::vector<uint8_t> rt_noiseless_;
+    std::vector<T> rt_conductance_;
     std::vector<ChordResistor> chord_resistors_;
     std::vector<T> jj_shunt_g_;
     std::vector<T> cap_shunt_g_;
+    std::vector<T> jj_shunt_noise_g_;
+    std::vector<T> cap_shunt_noise_g_;
     SparseCholesky<T> rt_chol_;
 
     // Current source couplings to tree elements (CSR-flattened for JJs)
@@ -106,10 +112,9 @@ private:
     mutable std::vector<T> tx_ihist2_buf_;
     mutable std::vector<T> disrc_dt_buf_;
     mutable std::vector<T> v_lt_buf_;
-    std::vector<T> jj_noise_g_;
-    std::vector<T> cap_noise_g_;
     mutable std::vector<T> jj_noise_curr_buf_;
     mutable std::vector<T> cap_noise_curr_buf_;
+    mutable std::vector<T> rt_noise_curr_buf_;
     bool has_bfs_tree_ind_ = false;
 
     void bind_path(
@@ -155,6 +160,8 @@ public:
         cap_sources_.assign(num_cap_, {});
         jj_shunt_g_.assign(num_jj_, T(0));
         cap_shunt_g_.assign(num_cap_, T(0));
+        jj_shunt_noise_g_.assign(num_jj_, T(0));
+        cap_shunt_noise_g_.assign(num_cap_, T(0));
 
         std::unordered_map<int32_t, uint32_t> edge_to_jj;
         std::unordered_map<int32_t, uint32_t> edge_to_cap;
@@ -173,6 +180,10 @@ public:
                         uint32_t rt_idx = static_cast<uint32_t>(rt_res_indices_.size());
                         edge_to_rt[eid] = rt_idx;
                         rt_res_indices_.push_back(static_cast<size_t>(dev));
+                        bool nl = e.is_fictitious ||
+                                  (res_ && static_cast<size_t>(dev) < res_->is_noiseless.size() && res_->is_noiseless[static_cast<size_t>(dev)] != 0);
+                        rt_noiseless_.push_back(nl ? 1 : 0);
+                        rt_conductance_.push_back((res_ && static_cast<size_t>(dev) < res_->conductance.size()) ? res_->conductance[static_cast<size_t>(dev)] : T(0));
                         break;
                     }
                     default: break;
@@ -209,15 +220,21 @@ public:
                     T g_val = res_->conductance[r_idx];
                     if (g_val <= T(0)) continue;
 
+                    const bool is_nl = e.is_fictitious ||
+                                       (r_idx < res_->is_noiseless.size() && res_->is_noiseless[r_idx] != 0);
                     ChordResistor cr;
+                    cr.res_idx = r_idx;
                     cr.conductance = g_val;
+                    cr.noiseless = is_nl;
                     auto path = tree->find_tree_path(e.u, e.v, graph->num_nodes());
                     bind_path(path, edge_to_jj, edge_to_cap, edge_to_rt, edge_to_vsrc,
                               cr.jjs, cr.caps, cr.rts, cr.vsrcs);
                     if (cr.jjs.size() == 1 && cr.caps.empty() && cr.rts.empty() && cr.vsrcs.empty()) {
                         jj_shunt_g_[cr.jjs[0].idx] += g_val;
+                        if (!is_nl) jj_shunt_noise_g_[cr.jjs[0].idx] += g_val;
                     } else if (cr.caps.size() == 1 && cr.jjs.empty() && cr.rts.empty() && cr.vsrcs.empty()) {
                         cap_shunt_g_[cr.caps[0].idx] += g_val;
+                        if (!is_nl) cap_shunt_noise_g_[cr.caps[0].idx] += g_val;
                     } else {
                         chord_resistors_.push_back(std::move(cr));
                     }
@@ -343,17 +360,9 @@ public:
         disrc_dt_buf_.assign(sources_.count, T(0));
         v_lt_buf_.assign(proj_.num_tree_ind(), T(0));
 
-        jj_noise_g_.assign(num_jj_, T(0));
-        for (size_t j = 0; j < num_jj_; ++j) {
-            T gn = (jj_.Rn[j] > T(0)) ? T(1) / jj_.Rn[j] : T(0);
-            jj_noise_g_[j] = gn + jj_shunt_g_[j];
-        }
-        cap_noise_g_.assign(num_cap_, T(0));
-        for (size_t c = 0; c < num_cap_; ++c) {
-            cap_noise_g_[c] = cap_shunt_g_[c];
-        }
         jj_noise_curr_buf_.assign(num_jj_, T(0));
         cap_noise_curr_buf_.assign(num_cap_, T(0));
+        rt_noise_curr_buf_.assign(num_rt_, T(0));
 
         // Flatten jj_sources_ into CSR
         jj_src_offsets_.assign(num_jj_ + 1, 0);
@@ -377,10 +386,16 @@ public:
 
     // Draw piecewise-constant Gaussian white thermal noise currents for step dt_step:
     //   <I_th(t) I_th(t')> = 2 k_B T G_eff delta(t - t')  =>  sigma_I = sqrt(2 k_B T G_eff / dt_step)
-    void sample_step_noise(T temp_k, T dt_step, uint64_t& rng_state) const noexcept {
+    // Covers:
+    //   1) JJ dynamic quasiparticle conductance G_qp(V_j) + physical parallel shunts (excludes lossless T-lines)
+    //   2) Capacitor physical parallel shunts (excludes lossless T-lines)
+    //   3) All general physical chord resistors projected along their fundamental loops
+    //   4) All physical tree resistors R_T
+    void sample_step_noise(T temp_k, T dt_step, uint64_t& rng_state, const T* y_curr = nullptr) const noexcept {
+        std::fill(jj_noise_curr_buf_.begin(), jj_noise_curr_buf_.end(), T(0));
+        std::fill(cap_noise_curr_buf_.begin(), cap_noise_curr_buf_.end(), T(0));
+        std::fill(rt_noise_curr_buf_.begin(), rt_noise_curr_buf_.end(), T(0));
         if (temp_k <= T(0) || dt_step <= T(0)) {
-            std::fill(jj_noise_curr_buf_.begin(), jj_noise_curr_buf_.end(), T(0));
-            std::fill(cap_noise_curr_buf_.begin(), cap_noise_curr_buf_.end(), T(0));
             return;
         }
         auto next_uniform01 = [&rng_state]() noexcept -> double {
@@ -392,31 +407,54 @@ public:
             // Convert 53-bit integer to open interval (0, 1]
             return (static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
         };
-        auto draw_gaussian_pair = [&](double& z0, double& z1) noexcept {
+        bool has_spare = false;
+        double spare_z = 0.0;
+        auto draw_normal = [&]() noexcept -> double {
+            if (has_spare) {
+                has_spare = false;
+                return spare_z;
+            }
             double u1 = std::max(next_uniform01(), 1e-15);
             double u2 = next_uniform01();
             double r = std::sqrt(-2.0 * std::log(u1));
             double theta = constants::TWO_PI * u2;
-            z0 = r * std::cos(theta);
-            z1 = r * std::sin(theta);
+            spare_z = r * std::sin(theta);
+            has_spare = true;
+            return r * std::cos(theta);
         };
 
         const T pre = (T(2) * static_cast<T>(constants::BOLTZMANN) * temp_k) / dt_step;
-        for (size_t i = 0; i < num_jj_; i += 2) {
-            double z0 = 0.0, z1 = 0.0;
-            draw_gaussian_pair(z0, z1);
-            jj_noise_curr_buf_[i] = static_cast<T>(z0) * std::sqrt(pre * jj_noise_g_[i]);
-            if (i + 1 < num_jj_) {
-                jj_noise_curr_buf_[i + 1] = static_cast<T>(z1) * std::sqrt(pre * jj_noise_g_[i + 1]);
+        const T* v_jj_curr = (y_curr != nullptr) ? (y_curr + num_jj_) : nullptr;
+
+        // 1. JJ dynamic quasiparticle conductance G_qp(V_j) + physical single-JJ parallel shunts
+        for (size_t i = 0; i < num_jj_; ++i) {
+            T v_j = (v_jj_curr != nullptr) ? v_jj_curr[i] : T(0);
+            T g_eff = jj_.evaluate_gqp(i, v_j) + jj_shunt_noise_g_[i];
+            if (g_eff > T(0)) {
+                jj_noise_curr_buf_[i] += static_cast<T>(draw_normal()) * std::sqrt(pre * g_eff);
             }
         }
-        for (size_t c = 0; c < num_cap_; c += 2) {
-            double z0 = 0.0, z1 = 0.0;
-            draw_gaussian_pair(z0, z1);
-            cap_noise_curr_buf_[c] = static_cast<T>(z0) * std::sqrt(pre * cap_noise_g_[c]);
-            if (c + 1 < num_cap_) {
-                cap_noise_curr_buf_[c + 1] = static_cast<T>(z1) * std::sqrt(pre * cap_noise_g_[c + 1]);
+
+        // 2. Physical single-capacitor parallel shunts
+        for (size_t c = 0; c < num_cap_; ++c) {
+            if (cap_shunt_noise_g_[c] > T(0)) {
+                cap_noise_curr_buf_[c] += static_cast<T>(draw_normal()) * std::sqrt(pre * cap_shunt_noise_g_[c]);
             }
+        }
+
+        // 3. General physical chord resistors (projected with correlated KCL signs along fundamental loop)
+        for (const auto& cr : chord_resistors_) {
+            if (cr.noiseless || cr.conductance <= T(0)) continue;
+            T i_n = static_cast<T>(draw_normal()) * std::sqrt(pre * cr.conductance);
+            for (const auto& ref : cr.jjs) jj_noise_curr_buf_[ref.idx] += static_cast<T>(ref.sign) * i_n;
+            for (const auto& ref : cr.caps) cap_noise_curr_buf_[ref.idx] += static_cast<T>(ref.sign) * i_n;
+            for (const auto& ref : cr.rts) rt_noise_curr_buf_[ref.idx] += static_cast<T>(ref.sign) * i_n;
+        }
+
+        // 4. Physical tree resistors R_T
+        for (size_t rt = 0; rt < num_rt_; ++rt) {
+            if (rt_noiseless_[rt] || rt_conductance_[rt] <= T(0)) continue;
+            rt_noise_curr_buf_[rt] += static_cast<T>(draw_normal()) * std::sqrt(pre * rt_conductance_[rt]);
         }
     }
 
@@ -425,6 +463,7 @@ public:
         const T s = std::sqrt(dt_old / dt_new);
         for (size_t i = 0; i < num_jj_; ++i) jj_noise_curr_buf_[i] *= s;
         for (size_t c = 0; c < num_cap_; ++c) cap_noise_curr_buf_[c] *= s;
+        for (size_t rt = 0; rt < num_rt_; ++rt) rt_noise_curr_buf_[rt] *= s;
     }
 
     // Evaluates dy/dt = f(t, y)
@@ -449,7 +488,7 @@ public:
         T* dv_cap_dt = (num_cap_ > 0) ? (dydt + 2 * num_jj_ + num_cap_) : nullptr;
         T* dphi_rt_dt = (num_rt_ > 0) ? (dydt + 2 * num_jj_ + 2 * num_cap_) : nullptr;
 
-        // 1. Evaluate independent V and I sources
+        // 1. Evaluate independent V, P (phase), and I sources
 #if defined(_OPENMP)
         #pragma omp parallel for if(sources_.count >= 512) schedule(static)
 #endif
@@ -457,6 +496,9 @@ public:
             if (sources_.source_kind[s] == 'V') {
                 vsrc_v_buf_[s] = sources_.waveforms[s].evaluate(t);
                 vsrc_phi_buf_[s] = sources_.waveforms[s].integrate_flux(t);
+            } else if (sources_.source_kind[s] == 'P') {
+                vsrc_phi_buf_[s] = static_cast<T>(constants::PHI0_OVER_TWO_PI) * sources_.waveforms[s].evaluate(t);
+                vsrc_v_buf_[s] = static_cast<T>(constants::PHI0_OVER_TWO_PI) * sources_.waveforms[s].evaluate_derivative(t);
             } else if (sources_.source_kind[s] == 'I') {
                 isrc_val_buf_[s] = sources_.waveforms[s].evaluate(t);
             }
@@ -531,7 +573,7 @@ public:
 
         if (num_rt_ > 0) {
             for (size_t rt = 0; rt < num_rt_; ++rt) {
-                rt_rhs_buf_[rt] = -loop_rt_buf_[rt] + ext_rt_buf_[rt];
+                rt_rhs_buf_[rt] = -loop_rt_buf_[rt] + ext_rt_buf_[rt] + rt_noise_curr_buf_[rt];
             }
             for (size_t r = 0; r < chord_resistors_.size(); ++r) {
                 const auto& cr = chord_resistors_[r];
@@ -572,8 +614,7 @@ public:
             jj_.evaluate(i, phi_jj[i], v_jj[i], i_sc, i_qp, g_qp);
 
             T i_shunt = jj_shunt_g_[i] * v_jj[i];
-            T c_j = std::max<T>(jj_.Cap[i], T(1e-18));
-            dv_jj_dt[i] = (-i_sc - i_qp - i_shunt - loop_jj_buf_[i] - res_jj_buf_[i] + ext_jj_buf_[i] + jj_noise_curr_buf_[i]) / c_j;
+            dv_jj_dt[i] = (-i_sc - i_qp - i_shunt - loop_jj_buf_[i] - res_jj_buf_[i] + ext_jj_buf_[i] + jj_noise_curr_buf_[i]) * jj_.inv_Cap[i];
         }
 
         // 6. Evaluate tree capacitor derivatives
@@ -599,6 +640,9 @@ public:
             if (sources_.source_kind[s] == 'V') {
                 vsrc_v_buf_[s] = sources_.waveforms[s].evaluate(t);
                 vsrc_phi_buf_[s] = sources_.waveforms[s].integrate_flux(t);
+            } else if (sources_.source_kind[s] == 'P') {
+                vsrc_phi_buf_[s] = static_cast<T>(constants::PHI0_OVER_TWO_PI) * sources_.waveforms[s].evaluate(t);
+                vsrc_v_buf_[s] = static_cast<T>(constants::PHI0_OVER_TWO_PI) * sources_.waveforms[s].evaluate_derivative(t);
             } else if (sources_.source_kind[s] == 'I') {
                 isrc_val_buf_[s] = sources_.waveforms[s].evaluate(t);
             }
@@ -688,6 +732,9 @@ public:
             if (sources_.source_kind[s] == 'V') {
                 vsrc_v_buf_[s] = sources_.waveforms[s].evaluate(t);
                 vsrc_phi_buf_[s] = sources_.waveforms[s].integrate_flux(t);
+            } else if (sources_.source_kind[s] == 'P') {
+                vsrc_phi_buf_[s] = static_cast<T>(constants::PHI0_OVER_TWO_PI) * sources_.waveforms[s].evaluate(t);
+                vsrc_v_buf_[s] = static_cast<T>(constants::PHI0_OVER_TWO_PI) * sources_.waveforms[s].evaluate_derivative(t);
             } else if (sources_.source_kind[s] == 'I') {
                 isrc_val_buf_[s] = sources_.waveforms[s].evaluate(t);
             }
@@ -765,6 +812,36 @@ public:
             }
             out_v_nodes[step.node] = out_v_nodes[step.parent] - static_cast<T>(step.dir) * v_branch;
         }
+    }
+
+    // Reconstruct branch currents I(L) for all inductors at committed state t
+    void compute_inductor_currents(T t, const T* y, std::vector<T>& out_i_ind) const noexcept {
+        const T* phi_jj = y;
+        const T* phi_cap = (num_cap_ > 0) ? (y + 2 * num_jj_) : nullptr;
+        const T* phi_rt = (num_rt_ > 0) ? (y + 2 * num_jj_ + 2 * num_cap_) : nullptr;
+
+        for (size_t s = 0; s < sources_.count; ++s) {
+            if (sources_.source_kind[s] == 'V') {
+                vsrc_phi_buf_[s] = sources_.waveforms[s].integrate_flux(t);
+            } else if (sources_.source_kind[s] == 'P') {
+                vsrc_phi_buf_[s] = static_cast<T>(constants::PHI0_OVER_TWO_PI) * sources_.waveforms[s].evaluate(t);
+            } else if (sources_.source_kind[s] == 'I') {
+                isrc_val_buf_[s] = sources_.waveforms[s].evaluate(t);
+            }
+        }
+
+        proj_.evaluate_injected_currents_full(
+            phi_jj, phi_cap, phi_rt,
+            sources_.count > 0 ? vsrc_phi_buf_.data() : nullptr,
+            sources_.count > 0 ? isrc_val_buf_.data() : nullptr,
+            loop_jj_buf_.data(),
+            num_cap_ > 0 ? loop_cap_buf_.data() : nullptr,
+            num_rt_ > 0 ? loop_rt_buf_.data() : nullptr
+        );
+        proj_.extract_all_inductor_currents(
+            sources_.count > 0 ? isrc_val_buf_.data() : nullptr,
+            out_i_ind
+        );
     }
 };
 

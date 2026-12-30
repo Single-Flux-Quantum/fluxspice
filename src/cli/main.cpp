@@ -10,7 +10,7 @@ void print_banner() {
               << "=======================================================================\n"
               << "       FluxSPICE™: Next-Generation VLSI Superconducting SPICE           \n"
               << "             Topological Pure-ODE & Data-Oriented Engine               \n"
-              << "                 Version 0.1.0 (Phase 1 CPU Core)                      \n"
+              << "                 Version 1.0.0 (CPU Pure-ODE Engine)                   \n"
               << "=======================================================================\n\n";
 }
 
@@ -42,7 +42,6 @@ int main(int argc, char* argv[]) {
     bool cli_has_temp = false;
     uint64_t cli_seed = 42;
     bool cli_has_seed = false;
-    (void)verbose;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -110,7 +109,18 @@ int main(int argc, char* argv[]) {
               << "  Loop Matrix F_JL:   " << sim.loop_proj.num_jj() << " x " << sim.loop_proj.num_ind_chords()
               << " (coupled SPD dim: " << sim.loop_proj.coupled_dim() << ", backend: "
               << sim.loop_proj.cholesky_backend() << ")\n"
-              << "  Threads Allocated:  " << sim.num_threads << "\n" << std::endl;
+              << "  Threads Allocated:  " << sim.num_threads << "\n";
+    if (verbose) {
+        const bool noise_on = sim.cli_override_noise ? sim.cli_enable_noise : sim.parser.tran.enable_noise;
+        const double temp_k = sim.cli_override_temp ? sim.cli_temp_kelvin : sim.parser.tran.temp_kelvin;
+        std::cout << "  Tree Inductors L_T: " << sim.loop_proj.num_tree_ind()
+                  << " | Tree Resistors R_T: " << sim.loop_proj.num_tree_res()
+                  << " | Components: " << sim.tree.num_components() << "\n"
+                  << "  Thermal Noise:      " << (noise_on ? "ENABLED" : "DISABLED")
+                  << " (T=" << temp_k << " K, seed="
+                  << (sim.cli_override_seed ? sim.cli_noise_seed : sim.parser.tran.noise_seed) << ")\n";
+    }
+    std::cout << std::endl;
 
     std::cout << "Starting Transient Simulation [0 -> " << (sim.parser.tran.tstop * 1e12) << " ps, dt_nom="
               << (sim.parser.tran.tstep * 1e12) << " ps]..." << std::endl;
@@ -130,7 +140,12 @@ int main(int argc, char* argv[]) {
               << "  Core Integration Time: " << std::fixed << std::setprecision(4)
               << sim.results.wall_clock_seconds << " seconds\n"
               << "  Throughput:            " << std::fixed << std::setprecision(1)
-              << (sim.results.total_steps / std::max(sim.results.wall_clock_seconds, 1e-6)) << " steps/sec\n" << std::endl;
+              << (sim.results.total_steps / std::max(sim.results.wall_clock_seconds, 1e-6)) << " steps/sec\n";
+    if (verbose) {
+        std::cout << "  ODE State Dimension:   " << sim.results.state_dimension << "\n"
+                  << "  dt_min Clamp Warnings: " << sim.results.dt_min_warnings << "\n";
+    }
+    std::cout << std::endl;
 
     std::cout << "Exporting Waveforms to: " << output_file << " ... " << std::flush;
     if (sim.export_csv(output_file)) {

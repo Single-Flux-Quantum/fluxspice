@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(fluxspice VERSION 0.1.0 LANGUAGES C CXX)
+project(fluxspice VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,11 +31,6 @@ target_include_directories(fluxspice_core PUBLIC
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(fluxspice_core PUBLIC OpenMP::OpenMP_CXX)
-else()
-    if(NOT MSVC)
-        target_compile_options(fluxspice_core PUBLIC -fopenmp)
-        target_link_options(fluxspice_core PUBLIC -fopenmp)
-    endif()
 endif()
 
 # Optional accelerated Sparse Cholesky backends (falls back to built-in Native-Sparse-LDLT)

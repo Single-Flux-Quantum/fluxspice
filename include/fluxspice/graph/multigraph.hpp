@@ -7,6 +7,7 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <cctype>
 
 namespace fluxspice {
 
@@ -37,6 +38,12 @@ private:
     std::vector<Edge> edges_;
     NodeId next_node_id_ = 1; // 0 is reserved for GROUND
 
+    static std::string normalize_node_key(const std::string& name) {
+        std::string key = name;
+        for (char& c : key) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return key;
+    }
+
 public:
     CircuitMultigraph() {
         // Node 0 is Ground
@@ -46,17 +53,27 @@ public:
     }
 
     NodeId get_or_create_node(const std::string& name) {
-        if (name == "0" || name == "GND" || name == "gnd") {
+        std::string key = normalize_node_key(name);
+        if (key == "0" || key == "GND") {
             return GROUND_NODE;
         }
-        auto it = node_name_to_id_.find(name);
+        auto it = node_name_to_id_.find(key);
         if (it != node_name_to_id_.end()) {
             return it->second;
         }
         NodeId new_id = next_node_id_++;
-        node_name_to_id_[name] = new_id;
+        node_name_to_id_[std::move(key)] = new_id;
         id_to_node_name_.push_back(name);
         return new_id;
+    }
+
+    [[nodiscard]] NodeId find_node(const std::string& name) const {
+        std::string key = normalize_node_key(name);
+        if (key == "0" || key == "GND") {
+            return GROUND_NODE;
+        }
+        auto it = node_name_to_id_.find(key);
+        return (it != node_name_to_id_.end()) ? it->second : UNASSIGNED_NODE;
     }
 
     [[nodiscard]] std::string get_node_name(NodeId id) const {
@@ -68,7 +85,7 @@ public:
 
     NodeId create_auxiliary_node(const std::string& name) {
         NodeId new_id = next_node_id_++;
-        node_name_to_id_[name] = new_id;
+        node_name_to_id_[normalize_node_key(name)] = new_id;
         id_to_node_name_.push_back(name);
         return new_id;
     }

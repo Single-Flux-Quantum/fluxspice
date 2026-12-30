@@ -1,77 +1,77 @@
-* Superconducting SPICE Netlist (Disclosed Paradigm: Cut-Balanced RSFQ (PBMap Dynamic Programming))
-* Circuit: top
-* Target PDK: mitll_sfq5ee
-* Gates: 3 | Splitters: 0 | DFFs: 22 | Total JJs: 107
-* Logic Depth (GLP Clock Cycles): 2
-* Total Estimated Area: 35000.0 um^2
-************************************************************************
-
+* ========================================================================
+* FluxSPICE Benchmark: alu (MIT-LL SFQ5ee)
+* 2-Bit SFQ ALU Core: Bitwise AND/OR/XOR + 2-Bit Pipelined Full Adder
+* ========================================================================
 .param Tclk=20.0p
 .tran 0.25p 500.0p 0 0.25p
 
-* Cell Library Macro Definitions
 .include mitll_sfq5ee_cells.inc
 
-* Clock Distribution Rail
+* Clock Distribution Rail (50 GHz)
 Vclk CLK 0 pulse(0 2m 5p 2p 2p 2p 20.0p)
 
-* Primary Input Signal Sources
-* PI: clk
-V_clk n_0 0 pulse(0 2m 10.0p 2p 2p 2p 40.0p)
-* PI: rst_n
-V_rst_n n_1 0 pulse(0 2m 10.5p 2p 2p 2p 40.0p)
+* Primary Inputs: a[0..1], b[0..1], cin
+V_a0  a_0 0 pulse(0 2m 10.0p 2p 2p 2p 40.0p)
+V_a1  a_1 0 pulse(0 2m 10.5p 2p 2p 2p 60.0p)
+V_b0  b_0 0 pulse(0 2m 11.0p 2p 2p 2p 40.0p)
+V_b1  b_1 0 pulse(0 2m 11.5p 2p 2p 2p 80.0p)
+V_cin cin 0 pulse(0 2m 12.0p 2p 2p 2p 100.0p)
 
-* Superconducting Gate-Level Pipelined Instances
-X_15_and_result n_13 n_14 CLK n_15 AND2T
-X_18_or_result n_16 n_17 CLK n_18 OR2T
-X_21_xor_result n_19 n_20 CLK n_21 XORT
-X_30_result n_29 CLK n_30 DFFT
-X_32_zero_flag n_31 CLK n_32 DFFT
-X_34_overflow_flag n_33 CLK n_34 DFFT
-X_35_result n_11 CLK n_35 DFFT
-X_36_overflow_flag n_26 CLK n_36 DFFT
-X_37_result n_12 CLK n_37 DFFT
-X_38_overflow_flag n_27 CLK n_38 DFFT
-X_39_result n_15 CLK n_39 DFFT
-X_41_overflow_flag n_40 CLK n_41 DFFT
-X_42_result n_18 CLK n_42 DFFT
-X_44_overflow_flag n_43 CLK n_44 DFFT
-X_45_result n_21 CLK n_45 DFFT
-X_47_overflow_flag n_46 CLK n_47 DFFT
-X_48_result n_22 CLK n_48 DFFT
-X_50_overflow_flag n_49 CLK n_50 DFFT
-X_51_result n_23 CLK n_51 DFFT
-X_53_overflow_flag n_52 CLK n_53 DFFT
-X_54_result n_24 CLK n_54 DFFT
-X_56_overflow_flag n_55 CLK n_56 DFFT
-X_58_result n_57 CLK n_58 DFFT
-X_60_overflow_flag n_59 CLK n_60 DFFT
-X_61_zero_flag n_28 CLK n_61 DFFT
+* 4-Way Splitter Trees for Operand Fanout (AND, OR, XOR, ADD)
+X_sp_a0_0 a_0    a0_l   a0_r   SPLIT
+X_sp_a0_1 a0_l   a0_and a0_or  SPLIT
+X_sp_a0_2 a0_r   a0_xor a0_add SPLIT
 
+X_sp_b0_0 b_0    b0_l   b0_r   SPLIT
+X_sp_b0_1 b0_l   b0_and b0_or  SPLIT
+X_sp_b0_2 b0_r   b0_xor b0_add SPLIT
 
-* Primary Input Signal Sources (8 Ports)
-* PI: op_code
-V_op n_29 0 pulse(0 2m 10.0p 2p 2p 2p 40.0p)
-* PI: a
-V_a n_13 0 pulse(0 2m 10.0p 2p 2p 2p 40.0p)
-* PI: b
-V_b n_14 0 pulse(0 2m 10.0p 2p 2p 2p 40.0p)
+X_sp_a1_0 a_1    a1_l   a1_r   SPLIT
+X_sp_a1_1 a1_l   a1_and a1_or  SPLIT
+X_sp_a1_2 a1_r   a1_xor a1_add SPLIT
 
-* Connect internal gate inputs
-R_wire_a1 n_13 n_16 0.001
-R_wire_a2 n_13 n_19 0.001
-R_wire_b1 n_14 n_17 0.001
-R_wire_b2 n_14 n_20 0.001
-R_wire_res n_15 n_57 0.001
+X_sp_b1_0 b_1    b1_l   b1_r   SPLIT
+X_sp_b1_1 b1_l   b1_and b1_or  SPLIT
+X_sp_b1_2 b1_r   b1_xor b1_add SPLIT
 
-* PO: result
-R_load_58 n_58 0 10.0
+* Bitwise Logic Units (Stage 1) + Output Registers (Stage 2)
+X_and0 a0_and b0_and CLK and0_s1 AND2T
+X_or0  a0_or  b0_or  CLK or0_s1  OR2T
+X_xor0 a0_xor b0_xor CLK xor0_s1 XORT
+X_and1 a1_and b1_and CLK and1_s1 AND2T
+X_or1  a1_or  b1_or  CLK or1_s1  OR2T
+X_xor1 a1_xor b1_xor CLK xor1_s1 XORT
+
+X_reg_and0 and0_s1 CLK alu_and0 DFFT
+X_reg_or0  or0_s1  CLK alu_or0  DFFT
+X_reg_xor0 xor0_s1 CLK alu_xor0 DFFT
+X_reg_and1 and1_s1 CLK alu_and1 DFFT
+X_reg_or1  or1_s1  CLK alu_or1  DFFT
+X_reg_xor1 xor1_s1 CLK alu_xor1 DFFT
+
+* 2-Bit Pipelined Full Adder Unit (Bit 0 -> Bit 1 with Stage-Aligned DFFs)
+X_fa0 a0_add b0_add cin CLK sum0_s1 c1_s1 FAT
+X_d_a1_0 a1_add CLK a1_d1 DFFT
+X_d_a1_1 a1_d1  CLK a1_d2 DFFT
+X_d_a1_2 a1_d2  CLK a1_d3 DFFT
+X_d_b1_0 b1_add CLK b1_d1 DFFT
+X_d_b1_1 b1_d1  CLK b1_d2 DFFT
+X_d_b1_2 b1_d2  CLK b1_d3 DFFT
+X_fa1 a1_d3 b1_d3 c1_s1 CLK alu_sum1 alu_cout FAT
+X_d_s0_0 sum0_s1 CLK s0_d1 DFFT
+X_d_s0_1 s0_d1   CLK s0_d2 DFFT
+X_d_s0_2 s0_d2   CLK alu_sum0 DFFT
 
 * Primary Output Terminations
-* PO: zero_flag
-R_load_62 n_61 0 10.0
-* PO: overflow_flag
-R_load_63 n_60 0 10.0
+R_load_and0 alu_and0 0 10.0
+R_load_or0  alu_or0  0 10.0
+R_load_xor0 alu_xor0 0 10.0
+R_load_and1 alu_and1 0 10.0
+R_load_or1  alu_or1  0 10.0
+R_load_xor1 alu_xor1 0 10.0
+R_load_sum0 alu_sum0 0 10.0
+R_load_sum1 alu_sum1 0 10.0
+R_load_cout alu_cout 0 10.0
 
-.plot v(CLK) v(n_1) v(n_29) v(n_13) v(n_14) v(n_58) v(n_61) v(n_60)
+.plot v(CLK) v(alu_and0) v(alu_xor0) v(alu_sum0) v(alu_sum1) v(alu_cout)
 .end
